@@ -5,7 +5,7 @@ use crate::{packet_features::PacketFeatures, Flow};
 
 const LOOKAHEAD: usize = 3;
 // Bound speculative traffic for large entries. Eleven cache lines cover
-// DarkFlow's key and common measurements through interarrival and window
+// RustiFlow's key and common measurements through interarrival and window
 // statistics on x86-64, leaving the colder tail to demand loads.
 const PREFETCH_BYTES: usize = 11 * 64;
 
@@ -53,7 +53,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::flows::{rusti_flow::DarkFlow, util::FlowExpireCause};
+    use crate::flows::{rusti_flow::RustiFlow, util::FlowExpireCause};
 
     fn packet(flow: u8, timestamp_us: i64) -> PacketFeatures {
         PacketFeatures {
@@ -69,7 +69,7 @@ mod tests {
 
     async fn export_sequence(staged: bool) -> Vec<(String, FlowExpireCause)> {
         let (sender, mut receiver) = mpsc::channel(32);
-        let mut table = FlowTable::<DarkFlow>::new(3, 1, NonZeroU64::new(1), sender, 1);
+        let mut table = FlowTable::<RustiFlow>::new(3, 1, NonZeroU64::new(1), sender, 1);
         // Fill the initial three usable buckets so the leading miss must grow
         // the table before any of the remaining hints can be consumed.
         for flow in 1..=3 {
@@ -112,7 +112,7 @@ mod tests {
     #[tokio::test]
     async fn a_false_hash_candidate_never_updates_another_flow() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut table = FlowTable::<DarkFlow>::new(60, 60, None, sender, 60);
+        let mut table = FlowTable::<RustiFlow>::new(60, 60, None, sender, 60);
         let first = packet(1, 0);
         let second = packet(2, 1);
         table.process_packet(&first).await;
@@ -140,7 +140,7 @@ mod tests {
     #[tokio::test]
     async fn staged_offline_batches_wait_for_the_shared_sweep() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut table = FlowTable::<DarkFlow>::new(60, 2, None, sender, 1);
+        let mut table = FlowTable::<RustiFlow>::new(60, 2, None, sender, 1);
         table.staged_lookup = true;
         // A shard-local scan at five seconds would split flow 1 before
         // its late packet. Offline sweeps arrive as separate messages.

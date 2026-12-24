@@ -6,6 +6,7 @@ use super::{
     basic_flow::BasicFlow,
     features::{packet_sequence::PacketSequence, util::FlowFeature},
     flow::Flow,
+    row::{fields, Record},
     util::FlowExpireCause,
 };
 
@@ -57,7 +58,7 @@ pub struct Lexnetflow {
 
 impl Flow for Lexnetflow {
     fn new(
-        flow_key: String,
+        flow_key: impl Into<Option<String>>,
         ipv4_source: IpAddr,
         port_source: u16,
         ipv4_destination: IpAddr,
@@ -98,11 +99,10 @@ impl Flow for Lexnetflow {
         self.packet_seq.close(timestamp_us, cause);
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{},{},{},{},{},{},{}",
-            // Basic Info
-            self.basic_flow.flow_key,
+    fn write_fields(&self, output: &mut impl Record) {
+        self.basic_flow.write_flow_id(output);
+        fields!(
+            output,
             self.basic_flow.ip_source,
             self.basic_flow.port_source,
             self.basic_flow.ip_destination,
@@ -110,9 +110,8 @@ impl Flow for Lexnetflow {
             self.basic_flow.protocol,
             self.basic_flow.get_first_timestamp(),
             self.basic_flow.get_flow_duration_usec(),
-            // Lexnetflow Info
-            self.packet_seq.dump_dir_len(),
-        )
+        );
+        self.packet_seq.write_dir_len(output);
     }
 
     fn get_features() -> String {
@@ -123,10 +122,8 @@ impl Flow for Lexnetflow {
         )
     }
 
-    fn dump_without_contamination(&self) -> String {
-        format!(
-            "{}", self.packet_seq.dump_dir_len()
-        )
+    fn write_clean_fields(&self, output: &mut impl Record) {
+        self.packet_seq.write_dir_len(output);
     }
 
     fn get_features_without_contamination() -> String {
@@ -145,5 +142,11 @@ impl Flow for Lexnetflow {
     ) -> (bool, FlowExpireCause) {
         self.basic_flow
             .is_expired(timestamp_us, active_timeout, idle_timeout)
+    }
+
+    #[cfg(feature = "experiment-deadline-index")]
+    fn expiration_deadline_us(&self, active_timeout: u64, idle_timeout: u64) -> Option<i64> {
+        self.basic_flow
+            .expiration_deadline_us(active_timeout, idle_timeout)
     }
 }

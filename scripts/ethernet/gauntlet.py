@@ -30,9 +30,9 @@ SIZES = {
 EXPORTS = {
     "baseline": [],
     "basic-csv": ["-f", "basic", "-o", "csv", "--header"],
-    "full-csv": ["-f", "darkflow", "-o", "csv", "--header"],
-    "full-parquet": ["-f", "darkflow", "-o", "parquet"],
-    "early-parquet": ["-f", "darkflow", "-o", "parquet", "--early-export", "2",
+    "full-csv": ["-f", "rustiflow", "-o", "csv", "--header"],
+    "full-parquet": ["-f", "rustiflow", "-o", "parquet"],
+    "early-parquet": ["-f", "rustiflow", "-o", "parquet", "--early-export", "2",
                       "--expiration-check-interval", "1"],
 }
 NET = Path("/sys/class/net")

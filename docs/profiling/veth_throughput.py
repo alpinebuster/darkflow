@@ -45,7 +45,7 @@ if [[ -n ${ACTIVE_TIMEOUT:-} ]]; then
     timeouts+=(--active-timeout "$ACTIVE_TIMEOUT" --expiration-check-interval 1)
 fi
 if [[ -n ${EARLY_EXPORT:-} ]]; then timeouts+=(--early-export "$EARLY_EXPORT"); fi
-taskset -c "$1" /darkflow -f darkflow --threads "${CAPTURE_WORKERS:-8}" --export-path /tmp/result.parquet \
+taskset -c "$1" /darkflow -f rustiflow --threads "${CAPTURE_WORKERS:-8}" --export-path /tmp/result.parquet \
     "${timeouts[@]}" "${capture[@]}" >/tmp/capture.log 2>&1 &
 pid=$!
 trap 'cat /tmp/capture.log >&2' EXIT

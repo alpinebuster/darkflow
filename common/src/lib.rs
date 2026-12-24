@@ -39,6 +39,10 @@ pub struct EbpfEventIpv4 {
     pub icmp_type: u8,
     pub icmp_code: u8,
     pub ttl: u8,
+    /// Bit 1: DF (IPv6: no Fragment header); bit 0: MF.
+    pub ip_flags: u8,
+    // Keep the ring reservation a multiple of eight bytes.
+    pub _padding: [u8; 7],
 }
 
 impl EbpfEventIpv4 {
@@ -60,6 +64,7 @@ impl EbpfEventIpv4 {
         icmp_type: u8,
         icmp_code: u8,
         ttl: u8,
+        ip_flags: u8,
     ) -> Self {
         EbpfEventIpv4 {
             timestamp_ns,
@@ -78,12 +83,14 @@ impl EbpfEventIpv4 {
             icmp_type,
             icmp_code,
             ttl,
+            ip_flags,
+            _padding: [0; 7],
         }
     }
 }
 
 // The eBPF programs and userspace exchange this record by size alone.
-const _: () = assert!(core::mem::size_of::<EbpfEventIpv4>() == 40);
+const _: () = assert!(core::mem::size_of::<EbpfEventIpv4>() == 48);
 
 /// BasicFeaturesIpv6 is a struct collection all ipv6 traffic data.
 ///
@@ -115,7 +122,9 @@ pub struct EbpfEventIpv6 {
     pub icmp_type: u8,
     pub icmp_code: u8,
     pub ttl: u8,
-    pub _padding: [u8; 8],
+    /// Bit 1: DF (IPv6: no Fragment header); bit 0: MF.
+    pub ip_flags: u8,
+    pub _padding: [u8; 7],
 }
 
 impl EbpfEventIpv6 {
@@ -137,6 +146,7 @@ impl EbpfEventIpv6 {
         icmp_type: u8,
         icmp_code: u8,
         ttl: u8,
+        ip_flags: u8,
     ) -> Self {
         EbpfEventIpv6 {
             timestamp_ns,
@@ -155,7 +165,8 @@ impl EbpfEventIpv6 {
             icmp_type,
             icmp_code,
             ttl,
-            _padding: [0; 8],
+            ip_flags,
+            _padding: [0; 7],
         }
     }
 }

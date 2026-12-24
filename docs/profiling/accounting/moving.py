@@ -59,7 +59,7 @@ def trial(directory, pcap, mode, truth):
     log = directory / "capture.log"
     env = dict(os.environ, RUST_LOG="info", DARKFLOW_REALTIME_STATS="1",
                DARKFLOW_EBPF_DIR=str(BUILD / "bpfel-unknown-none/release"))
-    capture = local(CAP, "taskset", "-c", "0-3", BUILD / "profiling/darkflow", "-f", "darkflow",
+    capture = local(CAP, "taskset", "-c", "0-3", BUILD / "profiling/darkflow", "-f", "rustiflow",
                     "-o", "parquet", "--export-path", parquet, "--threads", "2", "realtime", "cap0", "--ingress-only")
     samples = directory / "samples.jsonl"
     with ExitStack() as cleanup:

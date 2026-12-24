@@ -13,7 +13,7 @@ mod tests {
 
     use crate::{
         flow_table::FlowTable,
-        flows::{basic_flow::TcpCloseStyle, rusti_flow::DarkFlow, util::FlowExpireCause},
+        flows::{basic_flow::TcpCloseStyle, rusti_flow::RustiFlow, util::FlowExpireCause},
         packet_features::{PacketFeatures, ACK_FLAG, FIN_FLAG, PSH_FLAG, SYN_FLAG},
     };
 
@@ -97,6 +97,7 @@ mod tests {
                     0,
                     0,
                     64,
+                    0,
                 );
                 PacketFeatures::from_ebpf_event_ipv4(&event, REALTIME_OFFSET_US)
             }
@@ -124,6 +125,7 @@ mod tests {
                     0,
                     0,
                     64,
+                    2,
                 );
                 PacketFeatures::from_ebpf_event_ipv6(&event, REALTIME_OFFSET_US)
             }
@@ -147,7 +149,7 @@ mod tests {
         close_style: TcpCloseStyle,
     }
 
-    fn summarize(flow: &DarkFlow) -> FlowSummary {
+    fn summarize(flow: &RustiFlow) -> FlowSummary {
         FlowSummary {
             source_ip: flow.basic_flow.ip_source,
             source_port: flow.basic_flow.port_source,
@@ -162,8 +164,8 @@ mod tests {
 
     /// Feeds the segments in the given arrival order, then shuts the table
     /// down at the latest timestamp seen.
-    async fn run(family: Family, arrivals: &[Segment]) -> Vec<DarkFlow> {
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(arrivals.len() + 1);
+    async fn run(family: Family, arrivals: &[Segment]) -> Vec<RustiFlow> {
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(arrivals.len() + 1);
         let mut flow_table = FlowTable::new(3600, 120, None, tx, 60);
         let mut latest_us = i64::MIN;
         for arrival in arrivals {
@@ -246,10 +248,10 @@ mod tests {
                 packets.push(decode(family, &arrival));
             }
         }
-        let expected = rows::<DarkFlow>(&packets, None).await;
+        let expected = rows::<RustiFlow>(&packets, None).await;
         for size in 1..=packets.len() {
             assert_eq!(
-                rows::<DarkFlow>(&packets, Some(size)).await,
+                rows::<RustiFlow>(&packets, Some(size)).await,
                 expected,
                 "batch size {size}"
             );
@@ -275,7 +277,7 @@ mod tests {
         }
     }
 
-    fn summaries(flows: &[DarkFlow]) -> Vec<FlowSummary> {
+    fn summaries(flows: &[RustiFlow]) -> Vec<FlowSummary> {
         flows.iter().map(summarize).collect()
     }
 

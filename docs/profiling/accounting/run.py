@@ -113,7 +113,7 @@ def trial(directory, settings, mode, groups, hook="cap0", vlan_accel=None):
     if diagnostic:
         env["DARKFLOW_REALTIME_STATS"] = "1"
     parquet = directory / "flows.parquet"
-    capture = local(CAP, "taskset", "-c", "0-3", BUILD / "profiling/darkflow", "-f", "darkflow",
+    capture = local(CAP, "taskset", "-c", "0-3", BUILD / "profiling/darkflow", "-f", "rustiflow",
                     "-o", "parquet", "--export-path", parquet, "--threads", "2", "realtime",
                     hook, "--ingress-only")
     with contextlib.ExitStack() as stack:

@@ -15,7 +15,7 @@ mod tests {
             basic_flow::{BasicFlow, TcpCloseStyle},
             cidds_flow::CiddsFlow,
             flow::Flow,
-            rusti_flow::DarkFlow,
+            rusti_flow::RustiFlow,
             util::FlowExpireCause,
         },
         packet_features::{PacketFeatures, FIN_FLAG, RST_FLAG, SYN_FLAG},
@@ -66,6 +66,7 @@ mod tests {
             0,
             0,
             64,
+            0,
         );
         PacketFeatures::from_ebpf_event_ipv4(&event, realtime_offset_us)
     }
@@ -103,6 +104,7 @@ mod tests {
             0,
             0,
             64,
+            2,
         );
         PacketFeatures::from_ebpf_event_ipv6(&event, realtime_offset_us)
     }
@@ -253,7 +255,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn realtime_batch_hits_keep_one_export_per_seeded_biflow() {
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(256);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(256);
         let mut table = FlowTable::new(3600, 120, None, tx, 60);
         let mut replies = Vec::new();
         for port in 10000..10128 {
@@ -365,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_tuple_resets_orientation_snapshot_grid_and_deadlines() {
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
         let mut table = FlowTable::new(2, 60, NonZeroU64::new(1), tx, 60);
         let a = build_packet(0);
         let reply = |time| PacketFeatures {
@@ -459,7 +461,7 @@ mod tests {
         // beyond i64::MAX and make just the active deadline reachable.
         for arrival in [10_010_000, i64::MAX - 1_990_000] {
             check::<BasicFlow>(arrival).await;
-            check::<DarkFlow>(arrival).await;
+            check::<RustiFlow>(arrival).await;
             #[cfg(feature = "compact-flow")]
             check::<crate::flows::rusti_flow::compact::CompactFlow>(arrival).await;
         }
@@ -653,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn early_export_snapshot_is_closed_without_closing_the_live_flow() {
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(4);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(4);
         let mut flow_table = FlowTable::new(3600, 120, early_export_every(1), tx, 60);
 
         let mut forward_fin = build_packet(1_500_000);
@@ -696,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn offline_runs_preserve_late_packets_resets_and_explicit_sweeps() {
         async fn rows(packets: &[PacketFeatures], batch: Option<usize>) -> Vec<String> {
-            let (tx, mut rx) = mpsc::channel::<DarkFlow>(2 * packets.len());
+            let (tx, mut rx) = mpsc::channel::<RustiFlow>(2 * packets.len());
             let mut table = FlowTable::new(60, 2, early_export_every(1), tx, 1);
             if let Some(size) = batch {
                 for chunk in packets.chunks(size) {
@@ -804,8 +806,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn offline_and_realtime_bidirectional_exports_match() {
-        let (offline_tx, mut offline_rx) = mpsc::channel::<DarkFlow>(4);
-        let (realtime_tx, mut realtime_rx) = mpsc::channel::<DarkFlow>(4);
+        let (offline_tx, mut offline_rx) = mpsc::channel::<RustiFlow>(4);
+        let (realtime_tx, mut realtime_rx) = mpsc::channel::<RustiFlow>(4);
         let mut offline_table = FlowTable::new(3600, 120, None, offline_tx, 60);
         let mut realtime_table = FlowTable::new(3600, 120, None, realtime_tx, 60);
 
@@ -975,8 +977,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn offline_and_realtime_ipv6_bidirectional_exports_match() {
-        let (offline_tx, mut offline_rx) = mpsc::channel::<DarkFlow>(4);
-        let (realtime_tx, mut realtime_rx) = mpsc::channel::<DarkFlow>(4);
+        let (offline_tx, mut offline_rx) = mpsc::channel::<RustiFlow>(4);
+        let (realtime_tx, mut realtime_rx) = mpsc::channel::<RustiFlow>(4);
         let mut offline_table = FlowTable::new(3600, 120, None, offline_tx, 60);
         let mut realtime_table = FlowTable::new(3600, 120, None, realtime_tx, 60);
 
@@ -1181,7 +1183,7 @@ mod tests {
         let mut rows = Vec::new();
         for (interval, sweep_us) in [(1, 130_000_000), (60, 180_000_000)] {
             let (tx, mut rx) = mpsc::channel(8);
-            let mut table = FlowTable::<DarkFlow>::new(3600, 120, None, tx, interval);
+            let mut table = FlowTable::<RustiFlow>::new(3600, 120, None, tx, interval);
             table.process_packet(&build_packet(0)).await;
             table.process_packet(&build_packet(1_000_000)).await;
             let mut trigger = build_packet(sweep_us);

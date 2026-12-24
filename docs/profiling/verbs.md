@@ -25,7 +25,7 @@ SLICES hosts the following ran under noninteractive sudo.
 RUSTFLAGS="-C target-cpu=native" cargo build --locked --release -p darkflow \
   --features verbs-ingress,staged-flow-lookup
 sudo -n env DARKFLOW_EXPERIMENT_INGRESS=verbs DARKFLOW_REALTIME_STATS=latency \
-  target/release/darkflow --threads 16 -f darkflow -o csv --header \
+  target/release/darkflow --threads 16 -f rustiflow -o csv --header \
   --export-path flows.csv realtime "$RX" --ingress-only
 ```
 

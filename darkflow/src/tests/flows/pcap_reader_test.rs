@@ -9,7 +9,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::{
-        flows::{flow::Flow, rusti_flow::DarkFlow, util::FlowExpireCause},
+        flows::{flow::Flow, rusti_flow::RustiFlow, util::FlowExpireCause},
         pcap::read_pcap_file,
     };
 
@@ -54,10 +54,10 @@ mod tests {
         let path = temp_pcap_path("short-unsupported-frame");
         fs::write(&path, malformed_short_frame_pcap()).expect("pcap should be written");
 
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
 
         let result =
-            read_pcap_file::<DarkFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60).await;
+            read_pcap_file::<RustiFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60).await;
 
         fs::remove_file(&path).ok();
 
@@ -108,10 +108,10 @@ mod tests {
         let (bytes, corrupt_offset) = corrupt_record_after_one_packet_pcap();
         fs::write(&path, bytes).expect("pcap should be written");
 
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
 
         let result =
-            read_pcap_file::<DarkFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60).await;
+            read_pcap_file::<RustiFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60).await;
 
         fs::remove_file(&path).ok();
 
@@ -151,7 +151,7 @@ mod tests {
             }
             let file = tempfile::NamedTempFile::new().unwrap();
             fs::write(file.path(), bytes).unwrap();
-            let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+            let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
             read_pcap_file(file.path().to_str().unwrap(), tx, 1, 3600, 120, None, 60)
                 .await
                 .unwrap();
@@ -178,7 +178,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         fs::write(file.path(), bytes).unwrap();
 
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
         let error = read_pcap_file(file.path().to_str().unwrap(), tx, 1, 3600, 120, None, 60)
             .await
             .unwrap_err();
@@ -208,8 +208,8 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let mut runs = Vec::new();
         for threads in [1, 1, 8, 8] {
-            let (tx, mut rx) = mpsc::channel::<DarkFlow>(128);
-            read_pcap_file::<DarkFlow>(path.to_str().unwrap(), tx, threads, 3600, 120, None, 60)
+            let (tx, mut rx) = mpsc::channel::<RustiFlow>(128);
+            read_pcap_file::<RustiFlow>(path.to_str().unwrap(), tx, threads, 3600, 120, None, 60)
                 .await
                 .unwrap();
             assert!(rx.is_closed(), "a shard outlived the capture");
@@ -251,9 +251,9 @@ mod tests {
             bytes[offset + 4..offset + 8].copy_from_slice(&fraction.to_le_bytes());
             let path = temp_pcap_path("invalid-timestamp");
             fs::write(&path, bytes).unwrap();
-            let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+            let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
             let result =
-                read_pcap_file::<DarkFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60)
+                read_pcap_file::<RustiFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60)
                     .await;
             fs::remove_file(path).unwrap();
             let error = format!("{:#}", result.unwrap_err());
@@ -314,9 +314,9 @@ mod tests {
 
         let path = temp_pcap_path("pcapng-interfaces");
         fs::write(&path, bytes).unwrap();
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
         let result =
-            read_pcap_file::<DarkFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60).await;
+            read_pcap_file::<RustiFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60).await;
         fs::remove_file(path).unwrap();
         let error = format!("{:#}", result.unwrap_err());
         assert!(
@@ -359,9 +359,9 @@ mod tests {
             }
             let path = temp_pcap_path("pcapng-timestamp-range");
             fs::write(&path, bytes).unwrap();
-            let (tx, mut rx) = mpsc::channel::<DarkFlow>(8);
+            let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
             let result =
-                read_pcap_file::<DarkFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60)
+                read_pcap_file::<RustiFlow>(path.to_str().unwrap(), tx, 1, 3600, 120, None, 60)
                     .await;
             fs::remove_file(path).unwrap();
             let error = format!("{:#}", result.unwrap_err());

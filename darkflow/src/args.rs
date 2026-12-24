@@ -240,13 +240,15 @@ pub enum FlowType {
 
 impl FlowType {
     /// Every flow type, in the order the config TUI lists them.
-    pub const ALL: [FlowType; 7] = [
+    pub const ALL: [FlowType; 9] = [
         FlowType::Basic,
         FlowType::CIC,
         FlowType::CIDDS,
         FlowType::Nfstream,
         FlowType::UnswNb15,
         FlowType::Rustiflow,
+        FlowType::Darkflow,
+        FlowType::Lexnetflow,
         FlowType::Custom,
     ];
 
@@ -258,7 +260,9 @@ impl FlowType {
             FlowType::CIDDS => "cidds",
             FlowType::Nfstream => "nfstream",
             FlowType::UnswNb15 => "unsw-nb15",
-            FlowType::Rustiflow => "darkflow",
+            FlowType::Rustiflow => "rustiflow",
+            FlowType::Darkflow => "darkflow",
+            FlowType::Lexnetflow => "lexnetflow",
             FlowType::Custom => "custom",
         }
     }

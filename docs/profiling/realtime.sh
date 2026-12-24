@@ -50,7 +50,7 @@ send() {
 
 start_capture() {
     local prefix=$1
-    ip netns exec "$capture_ns" taskset -c 0-3 "$bin" -f darkflow -o "${DARKFLOW_PROFILE_FORMAT:-parquet}" \
+    ip netns exec "$capture_ns" taskset -c 0-3 "$bin" -f rustiflow -o "${DARKFLOW_PROFILE_FORMAT:-parquet}" \
         --export-path /dev/null --threads 2 realtime cap0 --ingress-only >"$prefix.capture" 2>&1 &
     capture_pid=$!
     for _ in {1..100}; do

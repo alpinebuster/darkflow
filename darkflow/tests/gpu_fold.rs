@@ -28,7 +28,7 @@ fn gpu_errors_precede_export_creation() {
             command.env("DARKFLOW_GPU_LIBRARY", path);
         }
         let result = command
-            .args(["-f", "darkflow", "-o", "csv", "--export-path"])
+            .args(["-f", "rustiflow", "-o", "csv", "--export-path"])
             .arg(&output)
             .args(["pcap", "unused.pcap"])
             .output()
@@ -49,8 +49,8 @@ fn cpu_only_command_ignores_library() {
     ];
     std::fs::write(&input, header).unwrap();
     for (features, slots) in [
-        ("darkflow", None),
-        ("darkflow", Some("0")),
+        ("rustiflow", None),
+        ("rustiflow", Some("0")),
         ("basic", Some("1")),
     ] {
         let mut command = cli();

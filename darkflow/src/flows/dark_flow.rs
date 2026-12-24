@@ -6,6 +6,7 @@ use super::{
     basic_flow::BasicFlow,
     features::{packet_sequence::PacketSequence, util::FlowFeature},
     flow::Flow,
+    row::{fields, Record},
     util::FlowExpireCause,
 };
 
@@ -20,7 +21,7 @@ pub struct Darkflow {
 
 impl Flow for Darkflow {
     fn new(
-        flow_key: String,
+        flow_key: impl Into<Option<String>>,
         ipv4_source: IpAddr,
         port_source: u16,
         ipv4_destination: IpAddr,
@@ -62,12 +63,10 @@ impl Flow for Darkflow {
         self.packet_seq.close(timestamp_us, cause);
     }
 
-    fn dump(&self) -> String {
-        // The dump of the customized darkflow.
-        format!(
-            "{},{},{},{},{},{},{},{},{}",
-            // Basic Info
-            self.basic_flow.flow_key,
+    fn write_fields(&self, output: &mut impl Record) {
+        self.basic_flow.write_flow_id(output);
+        fields!(
+            output,
             self.basic_flow.ip_source,
             self.basic_flow.port_source,
             self.basic_flow.ip_destination,
@@ -75,9 +74,8 @@ impl Flow for Darkflow {
             self.basic_flow.protocol,
             self.basic_flow.get_first_timestamp(),
             self.basic_flow.get_flow_duration_usec(),
-            // Darkflow Info
-            self.packet_seq.dump(),
-        )
+        );
+        self.packet_seq.write_fields(output);
     }
 
     fn get_features() -> String {
@@ -89,11 +87,8 @@ impl Flow for Darkflow {
         )
     }
 
-    fn dump_without_contamination(&self) -> String {
-        // The dump of the customized darkflow without contaminant features.
-        format!(
-            "{}", self.packet_seq.dump()
-        )
+    fn write_clean_fields(&self, output: &mut impl Record) {
+        self.packet_seq.write_fields(output);
     }
 
     fn get_features_without_contamination() -> String {
@@ -113,5 +108,101 @@ impl Flow for Darkflow {
     ) -> (bool, FlowExpireCause) {
         self.basic_flow
             .is_expired(timestamp_us, active_timeout, idle_timeout)
+    }
+
+    #[cfg(feature = "experiment-deadline-index")]
+    fn expiration_deadline_us(&self, active_timeout: u64, idle_timeout: u64) -> Option<i64> {
+        self.basic_flow
+            .expiration_deadline_us(active_timeout, idle_timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        flows::lexnet_flow::Lexnetflow,
+        packet_features::{ACK_FLAG, RST_FLAG, SYN_FLAG},
+    };
+    use common::ip_protocol;
+    use std::net::Ipv4Addr;
+
+    fn fields(row: &str) -> Vec<String> {
+        csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(row.as_bytes())
+            .records()
+            .next()
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn sequence_flow<T: Flow>() -> T {
+        let src = Ipv4Addr::new(192, 0, 2, 1).into();
+        let dst = Ipv4Addr::new(192, 0, 2, 2).into();
+        let mut flow = T::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
+        let first = PacketFeatures {
+            protocol: ip_protocol::TCP,
+            timestamp_us: 100,
+            length: 60,
+            window_size: 4096,
+            flags: SYN_FLAG,
+            ttl: 64,
+            ip_flags: 2,
+            ..Default::default()
+        };
+        assert!(!flow.update_flow(&first, true));
+        let reset = PacketFeatures {
+            protocol: ip_protocol::TCP,
+            timestamp_us: 125,
+            length: 40,
+            window_size: 0,
+            flags: ACK_FLAG | RST_FLAG,
+            ttl: 55,
+            ip_flags: 1,
+            ..Default::default()
+        };
+        assert!(flow.update_flow(&reset, false));
+        flow
+    }
+
+    #[test]
+    fn packet_sequences_keep_legacy_column_order_and_include_reset() {
+        let flow = sequence_flow::<Darkflow>();
+        let expected = [
+            "[1,-1]", "[60,40]", "[0,25]", "[4096,0]", "[0,0]", "[1,0]", "[0,1]", "[0,0]", "[0,1]",
+            "[0,0]", "[0,0]", "[0,0]", "[64,55]", "[1,0]", "[0,1]",
+        ];
+        let clean = fields(&flow.dump_without_contamination());
+        assert_eq!(clean, expected);
+        let full = fields(&flow.dump());
+        assert_eq!(full.len(), 23);
+        assert_eq!(full[0], "192.0.2.1:12345-192.0.2.2:443-6");
+        assert_eq!(full[7], "25");
+        assert_eq!(&full[8..], clean.as_slice());
+        assert_eq!(Darkflow::get_features().split(',').count(), 23);
+        assert_eq!(
+            Darkflow::get_features_without_contamination()
+                .split(',')
+                .count(),
+            15
+        );
+
+        let lexnet = sequence_flow::<Lexnetflow>();
+        assert_eq!(
+            fields(&lexnet.dump_without_contamination()).as_slice(),
+            &expected[..2]
+        );
+        assert_eq!(fields(&lexnet.dump()).len(), 10);
+        assert_eq!(Lexnetflow::get_features().split(',').count(), 10);
+        assert_eq!(
+            Lexnetflow::get_features_without_contamination()
+                .split(',')
+                .count(),
+            2
+        );
     }
 }

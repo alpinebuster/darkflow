@@ -250,16 +250,8 @@ fn stage(bundle: &Path) -> Result<(), anyhow::Error> {
     let ebpf_ipv6 = format!("target/{EBPF_TARGET}/release/darkflow-ebpf-ipv6");
     let files = [
         ("target/release/darkflow", "bin/darkflow", 0o755),
-        (
-            ebpf_ipv4.as_str(),
-            "lib/darkflow/darkflow-ebpf-ipv4",
-            0o644,
-        ),
-        (
-            ebpf_ipv6.as_str(),
-            "lib/darkflow/darkflow-ebpf-ipv6",
-            0o644,
-        ),
+        (ebpf_ipv4.as_str(), "lib/darkflow/darkflow-ebpf-ipv4", 0o644),
+        (ebpf_ipv6.as_str(), "lib/darkflow/darkflow-ebpf-ipv6", 0o644),
         (
             "packaging/systemd/darkflow@.service.in",
             "share/darkflow/darkflow@.service.in",

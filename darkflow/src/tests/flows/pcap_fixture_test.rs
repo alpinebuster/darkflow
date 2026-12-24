@@ -5,7 +5,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::{
-        flows::{flow::Flow, rusti_flow::DarkFlow, util::FlowExpireCause},
+        flows::{flow::Flow, rusti_flow::RustiFlow, util::FlowExpireCause},
         pcap::read_pcap_file,
     };
 
@@ -22,10 +22,10 @@ mod tests {
         row.split(',').count()
     }
 
-    async fn extract_fixture(name: &str) -> Vec<DarkFlow> {
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(64);
+    async fn extract_fixture(name: &str) -> Vec<RustiFlow> {
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(64);
 
-        read_pcap_file::<DarkFlow>(&fixture_path(name), tx, 1, 3600, 120, None, 60)
+        read_pcap_file::<RustiFlow>(&fixture_path(name), tx, 1, 3600, 120, None, 60)
             .await
             .expect("fixture pcap should parse successfully");
 
@@ -74,7 +74,7 @@ mod tests {
         for flow in &flows {
             assert_eq!(
                 count_csv_fields(&flow.dump()),
-                count_csv_fields(&DarkFlow::get_features())
+                count_csv_fields(&RustiFlow::get_features())
             );
         }
 
@@ -134,7 +134,7 @@ mod tests {
         for flow in &flows {
             assert_eq!(
                 count_csv_fields(&flow.dump()),
-                count_csv_fields(&DarkFlow::get_features())
+                count_csv_fields(&RustiFlow::get_features())
             );
         }
 

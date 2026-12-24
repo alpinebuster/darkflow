@@ -54,7 +54,7 @@ fi
 
 echo "Reprocessing $pcap_path with current local Darkflow"
 cargo run -p darkflow -- \
-    -f darkflow \
+    -f rustiflow \
     --header \
     --idle-timeout 120 \
     --active-timeout 3600 \

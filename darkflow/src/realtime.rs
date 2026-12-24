@@ -778,11 +778,11 @@ fn bump_memlock_rlimit() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flows::rusti_flow::DarkFlow;
+    use crate::flows::rusti_flow::RustiFlow;
 
     #[tokio::test]
     async fn shard_accounting_counts_packets_including_the_final_partial_batch() {
-        let (output, mut exports) = mpsc::channel::<DarkFlow>(8);
+        let (output, mut exports) = mpsc::channel::<RustiFlow>(8);
         let settings = PipelineSettings {
             shard_batch_size: 2,
             shard_queue_capacity: 1,
@@ -864,8 +864,8 @@ mod tests {
 
     #[test]
     fn ring_decoders_require_exactly_one_packed_record() {
-        // The producer's IPv4 and IPv6 ABIs use 40 and 72 bytes respectively.
-        for (decoder, size) in [(EventDecoder::Ipv4, 40), (EventDecoder::Ipv6, 72)] {
+        // The producer's IPv4 and IPv6 ABIs use 48 and 72 bytes respectively.
+        for (decoder, size) in [(EventDecoder::Ipv4, 48), (EventDecoder::Ipv6, 72)] {
             let mut storage = [0u8; 74];
             let bytes = &mut storage[1..];
             bytes[..8].copy_from_slice(&12_345_u64.to_ne_bytes());

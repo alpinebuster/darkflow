@@ -160,6 +160,7 @@ struct PacketInfo {
     network_header_length: u16,
     protocol: u8,
     ttl: u8,
+    ip_flags: u8,
 }
 
 impl PacketInfo {
@@ -170,6 +171,7 @@ impl PacketInfo {
             total_length: ipv4hdr.total_length.get(),
             network_header_length: network_header_length as u16,
             ttl: ipv4hdr.ttl,
+            ip_flags: ((ipv4hdr.flags_fragment_offset.get() >> 13) & 3) as u8,
             protocol: ipv4hdr.protocol,
         })
     }
@@ -198,6 +200,7 @@ impl PacketInfo {
             header.icmp_type(),
             header.icmp_code(),
             self.ttl,
+            self.ip_flags,
         )
     }
 }

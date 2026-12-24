@@ -10,7 +10,7 @@ from pathlib import Path
 from time import monotonic_ns
 
 
-def measure(binary, fmt, workload, path, pcap, features="darkflow"):
+def measure(binary, fmt, workload, path, pcap, features="rustiflow"):
     cmd = ["taskset", "-c", "0-5", binary, "-f", features, "-o", fmt,
            "--export-path", path, "--threads", "4"]
     if workload == "offline":
@@ -60,11 +60,11 @@ def main():
                ("current-parquet", args.candidate_binary, "parquet")]
     if args.old_binary:
         writers.insert(0, ("old-csv", args.old_binary, "csv"))
-    cases = [("offline", "darkflow"), ("replay4", "darkflow")]
+    cases = [("offline", "rustiflow"), ("replay4", "rustiflow")]
     if args.matrix:
         cases += [("offline", "basic")]
         cases += [(workload, features) for workload in ("replay4-long", "replay6-long")
-                  for features in ("basic", "darkflow")]
+                  for features in ("basic", "rustiflow")]
     filename = "writer-matrix.csv" if args.matrix else "export-heavy.csv"
     with (args.directory / filename).open("w") as file:
         results = csv.writer(file, lineterminator="\n")

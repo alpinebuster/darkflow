@@ -43,7 +43,7 @@ def trial(directory, pcap_dir, mode, binary):
                DARKFLOW_EBPF_DIR=str(BUILD / "bpfel-unknown-none/release"))
     if mode == "probe":
         env["DARKFLOW_PROBE_COUNTS"] = "1"
-    args = local(CAP, "taskset", "-c", "0-3", binary, "-f", "darkflow", "-o", "parquet",
+    args = local(CAP, "taskset", "-c", "0-3", binary, "-f", "rustiflow", "-o", "parquet",
                  "--export-path", parquet, "--threads", "2", "--active-timeout", "30", "--idle-timeout",
                  "1", "--expiration-check-interval", "1", "realtime", "cap0", "--ingress-only")
     with ExitStack() as cleanup:
@@ -149,5 +149,5 @@ if __name__ == "__main__":
             print(rep, mode, flush=True)
             trial(out / f"{rep}-{mode}", pcap_dir, mode, probe if mode == "probe" else BUILD / "profiling/darkflow")
 
-    fallback(out / "explicit-zero", probe, "darkflow", "0")
+    fallback(out / "explicit-zero", probe, "rustiflow", "0")
     fallback(out / "unsupported-columns", probe, "basic", "1")

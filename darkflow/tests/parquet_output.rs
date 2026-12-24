@@ -77,7 +77,9 @@ fn default_parquet_matches_csv_for_every_feature_set_and_projection() {
         "cidds",
         "nfstream",
         "unsw-nb15",
+        "rustiflow",
         "darkflow",
+        "lexnetflow",
         "custom",
     ] {
         for clean in [false, true] {
@@ -90,8 +92,7 @@ fn default_parquet_matches_csv_for_every_feature_set_and_projection() {
             args.extend(["-o", "csv", "--export-path", "check.csv", "--header"]);
             capture(dir.path(), &args, FIXTURE);
 
-            let csv = fs::read_to_string(dir.path().join("check.csv")).unwrap();
-            let mut lines = csv.lines();
+            let mut csv = csv::Reader::from_path(dir.path().join("check.csv")).unwrap();
             let reader = ParquetRecordBatchReaderBuilder::try_new(
                 File::open(dir.path().join("output.parquet")).unwrap(),
             )
@@ -102,7 +103,7 @@ fn default_parquet_matches_csv_for_every_feature_set_and_projection() {
                 .iter()
                 .map(|f| f.name().as_str())
                 .collect::<Vec<_>>();
-            assert_eq!(names.join(","), lines.next().unwrap());
+            assert_eq!(names, csv.headers().unwrap().iter().collect::<Vec<_>>());
             if feature == "basic" && !clean {
                 assert_eq!(
                     reader
@@ -130,12 +131,14 @@ fn default_parquet_matches_csv_for_every_feature_set_and_projection() {
                             .columns()
                             .iter()
                             .map(|col| csv_field(col.as_ref(), row))
-                            .collect::<Vec<_>>()
-                            .join(","),
+                            .collect::<Vec<_>>(),
                     );
                 }
             }
-            let mut expected: Vec<_> = lines.collect();
+            let mut expected: Vec<Vec<String>> = csv
+                .records()
+                .map(|row| row.unwrap().iter().map(str::to_owned).collect())
+                .collect();
             expected.sort_unstable();
             rows.sort_unstable();
             assert!(!rows.is_empty());
@@ -174,15 +177,13 @@ fn invalid_projection_capacity_preserves_the_destination() {
     for capacity in ["0", "invalid", "18446744073709551615"] {
         let result = Command::new(env!("CARGO_BIN_EXE_darkflow"))
             .env("DARKFLOW_PARQUET_QUEUE_CAPACITY", capacity)
-            .args(["-f", "darkflow", "--export-path"])
+            .args(["-f", "rustiflow", "--export-path"])
             .arg(&path)
             .args(["pcap", FIXTURE])
             .output()
             .unwrap();
         assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("DARKFLOW_PARQUET_QUEUE_CAPACITY")
-        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("DARKFLOW_PARQUET_QUEUE_CAPACITY"));
         assert_eq!(fs::read(&path).unwrap(), b"existing");
     }
 }
@@ -368,7 +369,7 @@ fn corrupt_input_fails_after_closing_the_valid_parquet_prefix() {
 
     let result = Command::new(env!("CARGO_BIN_EXE_darkflow"))
         .current_dir(dir.path())
-        .args(["-f", "darkflow", "--threads", "2", "pcap", "bad.pcap"])
+        .args(["-f", "rustiflow", "--threads", "2", "pcap", "bad.pcap"])
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&result.stderr);
@@ -408,7 +409,7 @@ fn parquet_write_errors_reach_the_cli() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_darkflow"));
     command.args([
         "-f",
-        "darkflow",
+        "rustiflow",
         "--threads",
         "2",
         "--export-path",

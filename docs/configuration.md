@@ -7,9 +7,9 @@ See the [before and after measurements](engineering-notes.md#2026-12-18-configur
 | Task | Previous requirement | Recommended command |
 | --- | --- | --- |
 | Native Linux release with TC | Two release eBPF builds plus a userspace build | `cargo build --release` with the [prerequisites](../README.md#prerequisites) |
-| Offline Parquet | Same invocation | `darkflow -f darkflow pcap capture.pcap` |
-| Realtime TC | External classifier files | `darkflow -f darkflow realtime eth0` with capture privileges |
-| CSV with a header | Required an explicit path | `darkflow -f darkflow -o csv --header pcap capture.pcap` |
+| Offline Parquet | Same invocation | `darkflow -f rustiflow pcap capture.pcap` |
+| Realtime TC | External classifier files | `darkflow -f rustiflow realtime eth0` with capture privileges |
+| CSV with a header | Required an explicit path | `darkflow -f rustiflow -o csv --header pcap capture.pcap` |
 | TOML | Required timeout and sweep values | `darkflow -c config.toml pcap capture.pcap` with only a feature set |
 
 Implicit paths protect existing files. Explicit paths still replace files.

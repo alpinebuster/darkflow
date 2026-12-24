@@ -148,6 +148,8 @@ mod tests {
         assert_eq!(realtime_packet.icmp_type, parsed_packet.icmp_type);
         assert_eq!(realtime_packet.icmp_code, parsed_packet.icmp_code);
         assert_eq!(realtime_packet.flags, parsed_packet.flags);
+        assert_eq!(realtime_packet.ttl, parsed_packet.ttl);
+        assert_eq!(realtime_packet.ip_flags, parsed_packet.ip_flags);
     }
 
     #[test]
@@ -182,6 +184,29 @@ mod tests {
         assert_eq!(features.protocol, ip_protocol::UDP);
         assert_eq!(features.source_port, 5353);
         assert_eq!(features.destination_port, 53);
+    }
+
+    #[test]
+    fn packet_fragment_flags_survive_offline_decoding() {
+        let udp = [0, 53, 0, 53, 0, 8, 0, 0];
+        for flags in 0..=3_u8 {
+            let mut bytes = build_ipv4_packet(ip_protocol::UDP, 0, &udp);
+            bytes[6] = flags << 5;
+            let packet = PacketFeatures::from_ipv4_packet(&bytes, 0, false).unwrap();
+            assert_eq!((packet.ttl, packet.ip_flags), (64, flags));
+        }
+        let bytes = build_ipv6_packet(ip_protocol::UDP, &udp);
+        let packet = PacketFeatures::from_ipv6_packet(&bytes, 0, false).unwrap();
+        assert_eq!((packet.ttl, packet.ip_flags), (64, 2));
+        for more in [0, 1] {
+            let mut payload = vec![0; 8];
+            payload[0] = ip_protocol::UDP;
+            payload[3] = more;
+            payload.extend_from_slice(&udp);
+            let bytes = build_ipv6_packet(ip_protocol::IPV6_FRAG, &payload);
+            let packet = PacketFeatures::from_ipv6_packet(&bytes, 0, false).unwrap();
+            assert_eq!((packet.ttl, packet.ip_flags), (64, more));
+        }
     }
 
     #[test]
@@ -266,7 +291,8 @@ mod tests {
         tcp[14..16].copy_from_slice(&4096_u16.to_be_bytes());
         tcp[20..].copy_from_slice(payload);
 
-        let bytes = build_ipv4_packet(ip_protocol::TCP, 0, &tcp);
+        let mut bytes = build_ipv4_packet(ip_protocol::TCP, 0, &tcp);
+        bytes[6] = 0x40; // DF
         let parsed_packet = PacketFeatures::from_ipv4_packet(&bytes, 1_234_567, false).unwrap();
 
         let realtime_offset_us = 1_000_000;
@@ -287,6 +313,7 @@ mod tests {
             0,
             0,
             64,
+            2,
         );
         let realtime_packet = PacketFeatures::from_ebpf_event_ipv4(&event, realtime_offset_us);
 
@@ -340,6 +367,7 @@ mod tests {
             8,
             0,
             64,
+            0,
         );
         let realtime_packet = PacketFeatures::from_ebpf_event_ipv4(&event, realtime_offset_us);
         assert_packet_features_match(&parsed_packet, &realtime_packet, 1_500_000);
@@ -367,6 +395,7 @@ mod tests {
             128,
             0,
             64,
+            2,
         );
         let realtime_packet = PacketFeatures::from_ebpf_event_ipv6(&event, realtime_offset_us);
         assert_packet_features_match(&parsed_packet, &realtime_packet, 1_500_000);
@@ -410,6 +439,7 @@ mod tests {
             0,
             0,
             64,
+            2,
         );
         let realtime_packet = PacketFeatures::from_ebpf_event_ipv6(&event, realtime_offset_us);
 

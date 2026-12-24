@@ -593,9 +593,7 @@ fn serve(path: &Path, slots: u32, ready: SyncSender<()>) -> Result<()> {
 }
 
 fn capacity(value: &str) -> Result<u32> {
-    let slots = value
-        .parse::<u32>()
-        .context("invalid DARKFLOW_GPU_SLOTS")?;
+    let slots = value.parse::<u32>().context("invalid DARKFLOW_GPU_SLOTS")?;
     ensure!(
         slots <= MAX_SLOTS,
         "DARKFLOW_GPU_SLOTS must be in 0..={MAX_SLOTS}"

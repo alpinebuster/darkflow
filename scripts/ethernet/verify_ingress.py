@@ -105,7 +105,7 @@ def verify(case, out, offline):
     packets = list(frames(case["tx_mac"], case["rx_mac"]))
     trace, csv_path = out / "fixture.pcap", out / "pcap.csv"
     write_trace(trace, packets)
-    subprocess.run([offline, "-f", "darkflow", "-o", "csv", "--header", "--export-path",
+    subprocess.run([offline, "-f", "rustiflow", "-o", "csv", "--header", "--export-path",
                     csv_path, "pcap", trace], check=True)
     header, expected = stable(csv_path)
     if len(expected) != 6 or sum(int(r["packet_count"]) for r in expected.values()) != 20:

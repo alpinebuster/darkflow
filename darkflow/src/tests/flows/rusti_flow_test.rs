@@ -6,21 +6,21 @@ mod tests {
         flows::{
             basic_flow::TcpCloseStyle,
             flow::Flow,
-            rusti_flow::DarkFlow,
+            rusti_flow::RustiFlow,
             util::{IpScope, PathLocality},
         },
         packet_features::{PacketFeatures, ACK_FLAG, SYN_FLAG},
     };
 
-    fn setup_rusti_flow() -> DarkFlow {
+    fn setup_rusti_flow() -> RustiFlow {
         setup_rusti_flow_with_endpoints(
             IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)),
         )
     }
 
-    fn setup_rusti_flow_with_endpoints(source_ip: IpAddr, destination_ip: IpAddr) -> DarkFlow {
-        DarkFlow::new(
+    fn setup_rusti_flow_with_endpoints(source_ip: IpAddr, destination_ip: IpAddr) -> RustiFlow {
+        RustiFlow::new(
             "rusti-flow".to_string(),
             source_ip,
             44444,
@@ -60,7 +60,7 @@ mod tests {
 
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         for protocol in [ip_protocol::UDP, ip_protocol::ICMP] {
-            let mut flow = DarkFlow::new("test".to_owned(), ip, 0, ip, 0, protocol, 0);
+            let mut flow = RustiFlow::new("test".to_owned(), ip, 0, ip, 0, protocol, 0);
             let is_icmp = protocol == ip_protocol::ICMP;
             for forward in [true, false] {
                 let packet = PacketFeatures {
@@ -79,9 +79,9 @@ mod tests {
                 (i64::from(is_icmp), i64::from(is_icmp))
             );
             for (headers, row) in [
-                (DarkFlow::get_features(), flow.dump()),
+                (RustiFlow::get_features(), flow.dump()),
                 (
-                    DarkFlow::get_features_without_contamination(),
+                    RustiFlow::get_features_without_contamination(),
                     flow.dump_without_contamination(),
                 ),
             ] {
@@ -185,7 +185,7 @@ mod tests {
                 }
             }
         }
-        check::<DarkFlow>(["fwd_bulk_rate_s", "bwd_bulk_rate_s"]);
+        check::<RustiFlow>(["fwd_bulk_rate_s", "bwd_bulk_rate_s"]);
         check::<CicFlow>(["Fwd Bulk Rate Avg", "Bwd Bulk Rate Avg"]);
     }
 
@@ -244,7 +244,7 @@ mod tests {
             }
             assert!(receiver.is_empty());
         }
-        check::<DarkFlow>(["active_total", "fwd_bulk_rate_s"]).await;
+        check::<RustiFlow>(["active_total", "fwd_bulk_rate_s"]).await;
         check::<CicFlow>(["Active Mean", "Fwd Bulk Rate Avg"]).await;
         #[cfg(feature = "compact-flow")]
         check::<crate::flows::rusti_flow::compact::CompactFlow>([
@@ -258,14 +258,14 @@ mod tests {
     fn dump_matches_feature_headers() {
         let flow = setup_rusti_flow();
 
-        assert_eq!(count_csv_fields(&DarkFlow::get_features()), 203);
+        assert_eq!(count_csv_fields(&RustiFlow::get_features()), 203);
         assert_eq!(
             count_csv_fields(&flow.dump()),
-            count_csv_fields(&DarkFlow::get_features())
+            count_csv_fields(&RustiFlow::get_features())
         );
         assert_eq!(
             count_csv_fields(&flow.dump_without_contamination()),
-            count_csv_fields(&DarkFlow::get_features_without_contamination())
+            count_csv_fields(&RustiFlow::get_features_without_contamination())
         );
     }
 

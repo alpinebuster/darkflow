@@ -9,7 +9,7 @@ fn text_queue_size_preserves_rows_and_invalid_values_leave_the_file_intact() {
         "--threads",
         "1",
         "-f",
-        "darkflow",
+        "rustiflow",
         "-o",
         "csv",
         "--header",
@@ -66,7 +66,7 @@ fn implicit_csv_destination_is_create_only() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_darkflow"));
     command.current_dir(dir.path()).args([
         "-f",
-        "darkflow",
+        "rustiflow",
         "-o",
         "csv",
         "--header",

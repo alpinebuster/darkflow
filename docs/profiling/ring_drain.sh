@@ -60,7 +60,7 @@ if [[ $stats_before != 0 ]]; then
     stats_changed=1
 fi
 
-ip netns exec "$cap" taskset -c "$capture_cpus" "$bin" -f darkflow --export-path "$output" \
+ip netns exec "$cap" taskset -c "$capture_cpus" "$bin" -f rustiflow --export-path "$output" \
     --threads 2 realtime cap0 --ingress-only >"$out/capture.log" 2>&1 &
 pid=$!
 for _ in {1..100}; do

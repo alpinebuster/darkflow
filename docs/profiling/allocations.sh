@@ -5,7 +5,7 @@ out=${1:?usage: allocations.sh OUTPUT_DIRECTORY PCAP}
 pcap=${2:?usage: allocations.sh OUTPUT_DIRECTORY PCAP}
 mkdir -p "$out"
 bin=${DARKFLOW_PROFILE_BIN:-target/profiling/darkflow}
-opts=(-f darkflow -o "${DARKFLOW_PROFILE_FORMAT:-parquet}" --export-path /dev/null --threads 4)
+opts=(-f rustiflow -o "${DARKFLOW_PROFILE_FORMAT:-parquet}" --export-path /dev/null --threads 4)
 for workload in offline replay4; do
     case "$workload" in
         offline) input=(pcap "$pcap") ;;

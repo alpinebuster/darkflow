@@ -43,6 +43,7 @@ impl Default for PacketFeatures {
             icmp_code: None,
             flags: 0,
             ttl: 0,
+            ip_flags: 0,
             tcp_payload: None,
         }
     }
@@ -67,6 +68,8 @@ pub struct PacketFeatures {
     pub flags: u8,
     /// IPv4 TTL or IPv6 hop limit.
     pub ttl: u8,
+    /// Bit 1: DF (IPv6: no Fragment header); bit 0: MF.
+    pub ip_flags: u8,
     /// Complete TCP segment payload on selected ports, when enabled for pcap.
     pub tcp_payload: Option<Box<[u8]>>,
 }
@@ -100,6 +103,7 @@ impl PacketFeatures {
             },
             flags: event.combined_flags,
             ttl: event.ttl,
+            ip_flags: event.ip_flags,
             tcp_payload: None,
         }
     }
@@ -132,6 +136,7 @@ impl PacketFeatures {
             },
             flags: event.combined_flags,
             ttl: event.ttl,
+            ip_flags: event.ip_flags,
             tcp_payload: None,
         }
     }
@@ -171,6 +176,7 @@ impl PacketFeatures {
                 timestamp_us,
                 length,
                 ttl: header.ttl,
+                ip_flags: ((header.flags_fragment_offset.get() >> 13) & 3) as u8,
                 ..Self::default()
             },
             payload,
@@ -188,9 +194,9 @@ impl PacketFeatures {
         let (header, rest) = Ipv6Header::ref_from_prefix(packet).ok()?;
         let declared_length = header.payload_length.get();
         let ip_payload = &rest[..rest.len().min(usize::from(declared_length))];
-        let (protocol, payload, fragmented) =
+        let (protocol, payload, ip_flags) =
             skip_ipv6_extension_headers(header.next_header, ip_payload)?;
-        let transport_length = if capture_tcp_payload && !fragmented {
+        let transport_length = if capture_tcp_payload && ip_flags & 1 == 0 {
             usize::from(declared_length).checked_sub(ip_payload.len() - payload.len())
         } else {
             None
@@ -207,6 +213,7 @@ impl PacketFeatures {
                     packet.len() as u16
                 },
                 ttl: header.hop_limit,
+                ip_flags,
                 ..Self::default()
             },
             payload,
@@ -234,26 +241,25 @@ fn monotonic_ns_to_epoch_us(timestamp_ns: u64, realtime_offset_us: i64) -> i64 {
     realtime_offset_us + (timestamp_ns / 1_000) as i64
 }
 
-fn skip_ipv6_extension_headers(
-    mut next_header: u8,
-    mut payload: &[u8],
-) -> Option<(u8, &[u8], bool)> {
+fn skip_ipv6_extension_headers(mut next_header: u8, mut payload: &[u8]) -> Option<(u8, &[u8], u8)> {
     const MAX_EXTENSION_HEADERS: usize = 8;
-    let mut fragmented = false;
+    let mut ip_flags = 2;
 
     for _ in 0..MAX_EXTENSION_HEADERS {
         let Some(extension) = Ipv6Extension::from_next_header(next_header) else {
-            return Some((next_header, payload, fragmented));
+            return Some((next_header, payload, ip_flags));
         };
         let prefix = *payload.first_chunk::<4>()?;
         let header_len = extension.header_length(prefix)?;
-        fragmented |= matches!(extension, Ipv6Extension::Fragment) && prefix[3] & 1 != 0;
+        if matches!(extension, Ipv6Extension::Fragment) {
+            ip_flags = (ip_flags | prefix[3]) & 1;
+        }
 
         next_header = prefix[0];
         payload = payload.get(header_len..)?;
     }
 
-    Some((next_header, payload, fragmented))
+    Some((next_header, payload, ip_flags))
 }
 
 // Both IP parsers pass a partially filled PacketFeatures by value. Inline
@@ -366,7 +372,11 @@ fn parse_ipv6_frag_flags(ipv6: &Ipv6Packet) -> (u8, u8) {
             if payload.len() >= 8 {
                 // frag_off_and_flags = Bytes 2 to 3
                 let frag_off_and_flags = u16::from_be_bytes([payload[2], payload[3]]);
-                mf = if (frag_off_and_flags & 0b1) != 0 { 1 } else { 0 };
+                mf = if (frag_off_and_flags & 0b1) != 0 {
+                    1
+                } else {
+                    0
+                };
                 ipv6_is_fragmented = 1;
 
                 // Next header = Bytes 0

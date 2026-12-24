@@ -26,9 +26,9 @@ use crate::flows::cic_flow::CicFlow;
 #[cfg(feature = "gpu-fold")]
 use crate::flows::features::biflow::gpu;
 #[cfg(feature = "compact-flow")]
-use crate::flows::rusti_flow::compact::CompactFlow as DarkFlow;
+use crate::flows::rusti_flow::compact::CompactFlow as SelectedRustiFlow;
 #[cfg(not(feature = "compact-flow"))]
-use crate::flows::rusti_flow::DarkFlow;
+use crate::flows::rusti_flow::RustiFlow as SelectedRustiFlow;
 use crate::pcap::read_pcap_file;
 use crate::realtime::{handle_realtime, replay_bench};
 use args::{
@@ -36,8 +36,8 @@ use args::{
 };
 use clap::Parser;
 use flows::{
-    basic_flow::BasicFlow, cidds_flow::CiddsFlow, custom_flow::CustomFlow, flow::Flow,
-    nf_flow::NfFlow, unsw_nb15_flow::UnswNb15Flow,
+    basic_flow::BasicFlow, cidds_flow::CiddsFlow, custom_flow::CustomFlow, dark_flow::Darkflow,
+    flow::Flow, lexnet_flow::Lexnetflow, nf_flow::NfFlow, unsw_nb15_flow::UnswNb15Flow,
 };
 use log::{debug, error, info};
 use output::spawn_output_writer;
@@ -170,7 +170,9 @@ async fn dispatch_replay(
         FlowType::CIDDS => execute_replay!(CiddsFlow),
         FlowType::Nfstream => execute_replay!(NfFlow),
         FlowType::UnswNb15 => execute_replay!(UnswNb15Flow),
-        FlowType::Rustiflow => execute_replay!(DarkFlow),
+        FlowType::Rustiflow => execute_replay!(SelectedRustiFlow),
+        FlowType::Darkflow => execute_replay!(Darkflow),
+        FlowType::Lexnetflow => execute_replay!(Lexnetflow),
         FlowType::Custom => execute_replay!(CustomFlow),
     }
     Ok(())
@@ -251,7 +253,7 @@ async fn dispatch_capture(config: Config) -> anyhow::Result<()> {
                 FlowType::CIDDS => execute_realtime!(CiddsFlow),
                 FlowType::Nfstream => execute_realtime!(NfFlow),
                 FlowType::UnswNb15 => execute_realtime!(UnswNb15Flow),
-                FlowType::Rustiflow => execute_realtime!(DarkFlow),
+                FlowType::Rustiflow => execute_realtime!(SelectedRustiFlow),
                 FlowType::Darkflow => execute_realtime!(Darkflow),
                 FlowType::Lexnetflow => execute_realtime!(Lexnetflow),
                 FlowType::Custom => execute_realtime!(CustomFlow),
@@ -310,7 +312,7 @@ async fn dispatch_capture(config: Config) -> anyhow::Result<()> {
                 FlowType::CIDDS => execute_offline!(CiddsFlow),
                 FlowType::Nfstream => execute_offline!(NfFlow),
                 FlowType::UnswNb15 => execute_offline!(UnswNb15Flow),
-                FlowType::Rustiflow => execute_offline!(DarkFlow),
+                FlowType::Rustiflow => execute_offline!(SelectedRustiFlow),
                 FlowType::Darkflow => execute_offline!(Darkflow),
                 FlowType::Lexnetflow => execute_offline!(Lexnetflow),
                 FlowType::Custom => execute_offline!(CustomFlow),

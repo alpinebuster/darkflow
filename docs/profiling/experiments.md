@@ -24,7 +24,7 @@ It diverts traffic on a dedicated test interface.
 
 ## Compact flow state
 
-The [two-way layout](#two-way-streams) is the default for `-f darkflow`
+The [two-way layout](#two-way-streams) is the default for `-f rustiflow`
 across pcap, replay and realtime capture. Use `--no-default-features` for
 the scalar reference or `--no-default-features --features compact-flow` for
 the forward layout described below. Keep the same receive backend and
@@ -212,7 +212,7 @@ From the project root, after building the library, run a local pcap check.
 cargo build --locked --release -p darkflow --features gpu-fold
 RUST_LOG=info DARKFLOW_GPU_SLOTS=1048576 \
   DARKFLOW_GPU_LIBRARY="$PWD/target/folds/librf_gpu.so" \
-  target/release/darkflow -f darkflow --threads 4 -o csv --header \
+  target/release/darkflow -f rustiflow --threads 4 -o csv --header \
     --export-path flows.csv pcap input.pcap
 ```
 

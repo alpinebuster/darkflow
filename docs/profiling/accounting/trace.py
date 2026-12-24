@@ -55,7 +55,7 @@ def trial(directory, setting, pcap, truth):
     parquet = directory / "flows.parquet"
     env = dict(os.environ, RUST_LOG="info", DARKFLOW_REALTIME_STATS="1",
                DARKFLOW_EBPF_DIR=str(BUILD / "bpfel-unknown-none/release"))
-    capture = local(CAP, "taskset", "-c", "0-3", BUILD / "profiling/darkflow", "-f", "darkflow",
+    capture = local(CAP, "taskset", "-c", "0-3", BUILD / "profiling/darkflow", "-f", "rustiflow",
                     "-o", "parquet", "--threads", "2", "--export-path", parquet, "realtime", "cap0", "--ingress-only")
     log = directory / "capture.log"
     with child(capture, log, env) as proc:

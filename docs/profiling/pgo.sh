@@ -34,7 +34,7 @@ if [[ $# == 0 ]]; then
 fi
 (
     export LLVM_PROFILE_FILE="$work/raw/%p.profraw"
-    train=("$out/release/darkflow" -f darkflow --threads 4 --export-path /dev/null)
+    train=("$out/release/darkflow" -f rustiflow --threads 4 --export-path /dev/null)
     replay=("${train[@]}" replay-bench --packets 3000000)
     "${replay[@]}" --flows 4096
     "${replay[@]}" --flows 30000 --ipv6

@@ -34,9 +34,25 @@ Select a set with `-f`.
 | `cidds` | 10 | CIDDS-style |
 | `nfstream` | 71 | NFStream-inspired |
 | `unsw-nb15` | 47 | [UNSW-NB15-inspired](docs/unsw-nb15.md) |
-| `darkflow`  | - | Represents the sequential traffic features |
+| `darkflow` | 23 (15 clean) | Packet direction, length, relative time, TCP window/flags, TTL and IP fragmentation sequences |
+| `lexnetflow` | 10 (2 clean) | Packet direction and length sequences |
 | `rustiflow` | 203 | Everything, including TCP quality signals (duplicate ACKs, zero windows, close style), retransmissions, and IP version, scope, and path locality |
 | `custom` | — | Your own; start from [`custom_flow.rs`](darkflow/src/flows/custom_flow.rs) |
+
+The executable and Cargo package are `darkflow`; `-f rustiflow` selects the
+upstream statistical schema, `-f darkflow` selects packet sequences, and
+`-f lexnetflow` selects direction/length sequences. For sequence exports, CSV
+uses quoted bracketed lists and Parquet uses UTF-8 strings containing those
+lists. The IPv6 `ip_df_seq` is 1 when no Fragment header is present. TTL
+and fragmentation flags are captured for all supported transport protocols.
+The sequence fields use the timestamp of the first observed packet as their
+relative-time origin.
+
+**Realtime ABI:** rebuild/install both eBPF classifiers together with the
+userspace binary after this merge fix. IPv4 ring records are now 48 bytes
+(previously 40); IPv6 records remain 72 bytes but contain the new flag byte.
+Old external classifier objects are incompatible.
+
 
 `--drop-contaminant-features` removes raw identifiers such as exact IPs and
 ports, so a model cannot learn shortcuts from them.
@@ -206,7 +222,7 @@ storage per queue. Check available locked memory and measure packet age.
 
 ### Tuning and experiments
 
-The default DarkFlow exporter handles ordered two-way TCP and UDP and
+The `rustiflow` compact exporter handles ordered two-way TCP and UDP and
 expands to general state as needed. For a dedicated high-cardinality
 one-way UDP workload, see the [layout measurements](docs/configuration.md#build-and-state).
 
@@ -404,7 +420,7 @@ batching, dispatch, shard flow tables, and exporter as `realtime`:
 
 ```bash
 cargo build --release
-./target/release/darkflow -f darkflow --export-path /dev/null replay-bench --packets 50000000 --flows 100000
+./target/release/darkflow -f rustiflow --export-path /dev/null replay-bench --packets 50000000 --flows 100000
 # Replay: packets=50000000 threads=12 wall_s=3.251 mpps=15.378 cpu_s=43.531 cpu_ns_per_packet=870.6 cpus_busy=13.39
 ```
 

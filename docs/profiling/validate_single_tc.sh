@@ -56,7 +56,7 @@ if [[ $mode == pressure ]]; then
     pcap="$run_dir/pressure.pcap"
     replay_flags=(--topspeed)
 fi
-ip netns exec "$cap" taskset -c 0-3 "$run_dir/userspace/profiling/darkflow" -f darkflow \
+ip netns exec "$cap" taskset -c 0-3 "$run_dir/userspace/profiling/darkflow" -f rustiflow \
     --export-path "$capture_path" --threads 2 realtime cap0 "${capture_flags[@]}" >"$out/capture.log" 2>&1 &
 pid=$!
 for _ in {1..100}; do

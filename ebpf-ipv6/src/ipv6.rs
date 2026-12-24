@@ -45,7 +45,8 @@ fn skip_ipv6_ext_headers(
     ctx: &impl PacketContext,
     mut next_hdr: u8,
     mut offset: usize,
-) -> Result<(u8, usize), ()> {
+) -> Result<(u8, usize, u8), ()> {
+    let mut ip_flags = 2;
     // Unrolled loop using a fixed number of iterations
     for _ in 0..MAX_EXT_HEADERS {
         let Some(extension) = Ipv6Extension::from_next_header(next_hdr) else {
@@ -55,22 +56,30 @@ fn skip_ipv6_ext_headers(
         let length = extension.header_length(prefix).ok_or(())?;
         // Validate the full extension, not just the prefix used to decode it.
         ctx.load_header::<u8>(offset + length - 1)?;
+        if matches!(extension, Ipv6Extension::Fragment) {
+            ip_flags = (ip_flags | prefix[3]) & 1;
+        }
         offset += length;
         next_hdr = prefix[0];
     }
 
-    Ok((next_hdr, offset))
+    Ok((next_hdr, offset, ip_flags))
 }
 
 pub(crate) fn process_packet(ctx: &impl PacketContext) -> Result<(), ()> {
     let network_offset = size_of::<EthernetHeader>();
     let ipv6hdr = ctx.load_header::<Ipv6Header>(network_offset)?;
-    let (final_proto, offset_after_ext) = skip_ipv6_ext_headers(
+    let (final_proto, offset_after_ext, ip_flags) = skip_ipv6_ext_headers(
         ctx,
         ipv6hdr.next_header,
         network_offset + size_of::<Ipv6Header>(),
     )?;
-    let packet_info = PacketInfo::new(&ipv6hdr, final_proto, offset_after_ext - network_offset)?;
+    let packet_info = PacketInfo::new(
+        &ipv6hdr,
+        final_proto,
+        offset_after_ext - network_offset,
+        ip_flags,
+    )?;
 
     match final_proto {
         ip_protocol::TCP => {
@@ -197,16 +206,23 @@ struct PacketInfo {
     network_header_length: u16,
     protocol: u8,
     ttl: u8,
+    ip_flags: u8,
 }
 
 impl PacketInfo {
-    fn new(ipv6hdr: &Ipv6Header, protocol: u8, network_header_length: usize) -> Result<Self, ()> {
+    fn new(
+        ipv6hdr: &Ipv6Header,
+        protocol: u8,
+        network_header_length: usize,
+        ip_flags: u8,
+    ) -> Result<Self, ()> {
         Ok(Self {
             ipv6_source: u128::from_ne_bytes(ipv6hdr.source),
             ipv6_destination: u128::from_ne_bytes(ipv6hdr.destination),
             total_length: size_of::<Ipv6Header>() as u16 + ipv6hdr.payload_length.get(),
             network_header_length: network_header_length as u16,
             ttl: ipv6hdr.hop_limit,
+            ip_flags,
             protocol,
         })
     }
@@ -235,6 +251,7 @@ impl PacketInfo {
             header.icmp_type(),
             header.icmp_code(),
             self.ttl,
+            self.ip_flags,
         )
     }
 }

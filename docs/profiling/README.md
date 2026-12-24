@@ -303,7 +303,7 @@ against a normal release on the same cores and with the same Cargo features.
 
 ```bash
 bash docs/profiling/pgo.sh
-target/pgo/darkflow -f darkflow --threads 12 --export-path target/pgo-run.parquet \
+target/pgo/darkflow -f rustiflow --threads 12 --export-path target/pgo-run.parquet \
   replay-bench --flows 30000 --packets 20000000
 ```
 
@@ -334,7 +334,7 @@ flow counts and valid checksums. The example creates a 6.08 GB file.
 
 ```bash
 python docs/profiling/generate_pcap.py target/storage.pcap --packets 20000000 --payload-seed 58291
-taskset -c 0-5 target/release/darkflow -f darkflow --threads 5 \
+taskset -c 0-5 target/release/darkflow -f rustiflow --threads 5 \
   --export-path target/storage.parquet pcap target/storage.pcap
 ```
 
@@ -431,7 +431,7 @@ Reproduce the offline CSV fingerprint and export diagnostics with:
 
 ```bash
 RUST_LOG=info DARKFLOW_PROFILE_RESOURCE_SUMMARY=1 DARKFLOW_PROFILE_EXPORT_BREAKDOWN=1 \
-    taskset -c 0-5 target/profiling/darkflow -f darkflow -o csv \
+    taskset -c 0-5 target/profiling/darkflow -f rustiflow -o csv \
     --export-path target/profile-baseline/offline.csv --header --threads 4 \
     pcap target/profile-baseline/mixed.pcap
 {

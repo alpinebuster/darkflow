@@ -83,8 +83,8 @@ def main():
     parser.add_argument(
         "--feature-type",
         required=True,
-        choices=["cic", "cidds", "darkflow", "lexnetflow", "nfstream", "darkflow"],
-        help="Feature type (cic, cidds, darkflow, lexnetflow, nfstream, darkflow (NTLFlow))"
+        choices=["basic", "cic", "cidds", "rustiflow", "darkflow", "lexnetflow", "nfstream", "unsw-nb15", "custom"],
+        help="Feature set to extract (darkflow is the packet-sequence schema)"
     )
     parser.add_argument(
         "--merge",

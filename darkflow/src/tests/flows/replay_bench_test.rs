@@ -6,7 +6,7 @@ mod tests {
 
     use crate::{
         args::{ExportConfig, FlowType, ReplayBenchArgs},
-        flows::{rusti_flow::DarkFlow, util::FlowExpireCause},
+        flows::{rusti_flow::RustiFlow, util::FlowExpireCause},
         realtime::replay_bench,
     };
 
@@ -30,7 +30,7 @@ mod tests {
             expiration_check_interval: 60,
             threads: None,
         };
-        let (tx, mut rx) = mpsc::channel::<DarkFlow>(1024);
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(1024);
 
         replay_bench(&replay_args, &config, 4, tx, tokio::spawn(async { Ok(()) }))
             .await

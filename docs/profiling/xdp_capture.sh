@@ -109,7 +109,7 @@ if [[ $stats_before != "$stats_wanted" ]]; then
     sysctl -qw "kernel.bpf_stats_enabled=$stats_wanted"
 fi
 
-ip netns exec "$cap" taskset -c 0-3 "$bin" -f darkflow \
+ip netns exec "$cap" taskset -c 0-3 "$bin" -f rustiflow \
     --export-path "$capture_out" --threads 2 realtime cap0 "${capture_flags[@]}" \
     >"$out/capture.log" 2>&1 &
 capture_pid=$!

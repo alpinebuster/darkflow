@@ -26,3 +26,4 @@ __pycache__
 llvm.sh
 darkflow-profile.svg
 darkflow.toml
+*.patch

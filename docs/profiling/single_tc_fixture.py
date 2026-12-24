@@ -96,8 +96,7 @@ def fixture():
                 "<5H3B2I3B", dest_port, source_port, len(body), total_len, window,
                 flags, proto, length, seq, ack, icmp_type, icmp_code, ttl,
             )
-            if family == 6:
-                record += bytes(8)
+            record += bytes([2 if family == 6 else 0]) + bytes(7)
             yield wire, None if skip else record
     yield macs + bytes.fromhex("88b5") + bytes(46), None
 
@@ -173,7 +172,7 @@ def check_rings(program_path, start, end):
 
         timestamps = []
         for event in events:
-            assert len(event) == (40 if "IPV4" in name else 72), (name, len(event))
+            assert len(event) == (48 if "IPV4" in name else 72), (name, len(event))
             timestamp, = struct.unpack_from("<Q", event)
             assert start <= timestamp <= end, (name, timestamp, start, end)
             timestamps.append(timestamp)

@@ -1,6 +1,6 @@
 # Tier 1 historical Linux throughput
 
-17 December 2026. All rates here use `-f darkflow` and the complete 203-column Parquet export. The baseline is `1483cfd9`. The initial replay and storage comparison used `4df64853`. Later builds are identified below. Both use Rust 1.99.0, locked dependencies and the ordinary release profile. The local Ryzen 9 5950X has 16 cores with SMT. The second host, nuccore, has an Intel Core Ultra 7 255H.
+17 December 2026. All rates here use `-f rustiflow` and the complete 203-column Parquet export. The baseline is `1483cfd9`. The initial replay and storage comparison used `4df64853`. Later builds are identified below. Both use Rust 1.99.0, locked dependencies and the ordinary release profile. The local Ryzen 9 5950X has 16 cores with SMT. The second host, nuccore, has an Intel Core Ultra 7 255H.
 
 The three measurements answer different questions.
 
@@ -86,7 +86,7 @@ The [initial replay series](userspace-replay.csv) compared `1483cfd9` with `4df6
 Example for one run from the repository root, with the binary and worker count fixed across arms.
 
 ```bash
-target/release/darkflow -f darkflow --threads 12 --export-path target/100k.parquet \
+target/release/darkflow -f rustiflow --threads 12 --export-path target/100k.parquet \
   replay-bench --packets 20000000 --flows 100000 --sources 8 \
   --payload-bytes 1460 --drain-burst 4096
 ```

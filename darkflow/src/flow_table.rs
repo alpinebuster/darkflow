@@ -1,4 +1,5 @@
 #[cfg(target_os = "linux")]
+#[path = "flow_table/batch_keys.rs"]
 mod batch_keys;
 #[cfg(target_os = "linux")]
 pub(crate) use batch_keys::BatchCanonicalizer;

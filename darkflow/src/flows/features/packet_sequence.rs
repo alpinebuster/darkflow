@@ -66,6 +66,36 @@ impl PacketSequence {
         }
     }
 
+    /// Numeric projection of the same columns written by `write_fields`.
+    /// Used by the Python binding to avoid CSV and per-packet Python objects.
+    #[allow(dead_code)]
+    pub(crate) fn f64_le_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.dirs.len() * 15 * 8);
+        macro_rules! column {
+            ($values:expr) => {
+                for &value in $values {
+                    bytes.extend_from_slice(&(value as f64).to_le_bytes());
+                }
+            };
+        }
+        column!(&self.dirs);
+        column!(&self.lens);
+        column!(&self.timestamps);
+        column!(&self.window);
+        column!(&self.fin);
+        column!(&self.syn);
+        column!(&self.rst);
+        column!(&self.psh);
+        column!(&self.ack);
+        column!(&self.urg);
+        column!(&self.cwr);
+        column!(&self.ece);
+        column!(&self.ttl);
+        column!(&self.ip_df);
+        column!(&self.ip_mf);
+        bytes
+    }
+
     fn write_list<T: ToString>(output: &mut impl Record, values: &[T]) {
         let inner = values
             .iter()

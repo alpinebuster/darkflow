@@ -21,10 +21,15 @@ log = "0.4"
 pcap-parser = "0.17.0"
 foldhash = "0.2"
 itoa = "1"
+ryu = "=1.0.23"
+tokio = { version = "=1.54.1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+csv = "1.3"
 
 [lints.rust]
 # The shared capture reader optionally uses CLI-only io_uring prefetch.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("io-uring-prefetch"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("io-uring-prefetch", "staged-flow-lookup", "dense-biflow", "experiment-deadline-index", "verbs-ingress", "deferred-biflow", "compact-biflow", "gpu-fold"))'] }
 
 [profile.release]
 lto = "thin"

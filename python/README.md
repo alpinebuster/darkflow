@@ -2,7 +2,8 @@
 
 This offline extension is built from the DarkFlow checkout. It shares the CLI's
 capture reader, packet decoder and sequence field implementation; its own Cargo
-workspace/lockfile avoids linking the CLI, eBPF, Arrow, or Tokio dependencies.
+workspace/lockfile avoids linking the CLI, eBPF, and Arrow dependencies.
+The flow-level API uses the shared FlowTable with a minimal Tokio runtime.
 
 ```sh
 # From the DarkFlow repository root, with the desired Python 3.12+ environment active:
@@ -40,5 +41,68 @@ when unknown or not safe to merge. A zero batch means EOF. A read error raises
 bounded (1–8192); native-frame batches may return early around 8 MiB. Use one
 reader per capture and consume batches in order.
 
-The binding preserves HyperTor-compatible filtering and does not impose the
-DarkFlow CLI's flow expiration policy. It is not a standalone flow exporter.
+The packet-level API preserves HyperTor-compatible filtering and does not
+impose the DarkFlow CLI's flow expiration policy.
+
+
+## Native flow-level API (FLOW_API_VERSION = 1)
+
+```python
+import numpy as np
+import darkflow_native as df
+
+reader = df.FlowReader("capture.pcap", active_timeout=3600,
+                       idle_timeout=120, expiration_check_interval=60,
+                       include_udp=True, packet_limit=None)
+done = False
+while not done:
+    flows, stats, done = reader.read_batch(1024)
+    for fid, proto, full_n, first_us, last_us, cause, data, headers, ordinals in flows:
+        x = np.frombuffer(data, dtype="<f8").reshape(15, -1)
+        # x is in FEATURE_NAMES order and contains the native PacketSequence.
+        print(fid, proto, full_n, x.shape, cause)
+```
+
+`FlowReader` uses the CLI's `FlowTable`, `Darkflow`, `BasicFlow`, and
+`PacketSequence`. The binding-specific `NativeFlow` wraps `Darkflow` only to
+track the full packet count, prefix header sizes, and capture record ordinals.
+No Python flow partitioner, CSV, subprocess, eBPF, or Arrow is involved.
+The capture clock triggers sweeps before packet decoding and at EOF, like the
+CLI offline dispatcher; early snapshots are disabled. It uses one flow table
+and one thread, not the CLI's parallel sharded export ordering.
+
+* `fid`: zero-based capture record ordinal of the first arriving accepted
+  packet. Stable across runs, independent of hash-map iteration/export order.
+* `proto`: TCP (6) or UDP (17). The Hypertor transport contract excludes ICMP
+  even though the CLI can export it. `include_udp=False` removes UDP.
+* `full_n`: entire flow packet count, even after the sequence prefix cap.
+* `first_us`, `last_us`: min/max packet timestamps at native microsecond precision.
+* `cause`: native `FlowExpireCause::as_str()`.
+* `data`: feature-major contiguous little-endian float64 bytes, shape `(15, n)`.
+  By default `n=full_n`; `packet_limit=k` retains `min(k, full_n)` only, but
+  does not shorten flow lifetime or statistics. Signed/regressing native
+  relative timestamps are not changed by the binding.
+* `headers`: `n` bytes, conservative IPv4 IP+TCP header sizes (zero if unsafe).
+* `ordinals`: little-endian uint64 capture record ordinals, retaining at least
+  the first five packets or the feature prefix, whichever is larger.
+* `stats`: `(packet_count, accepted_packet_count, first_ns, last_ns,
+  timestamp_regressions, max_backward_ns)` over the capture; first/last may be
+  None if empty. `done` indicates EOF **and** all exported flows drained.
+  An empty batch with `done=False` means reading is still in progress.
+
+Timeouts are unsigned whole seconds with the CLI's strict `>` rule; zero is
+not a disabled timeout. The binding uses strict, linktype-aware PCAP/PCAPNG
+reading, including per-interface snaplen, unlike the CLI's more permissive
+frame/snaplen heuristics. Compare TCP/UDP-only ordinary captures with the same
+parameters for sequence parity; output ordering and unusual encapsulations
+may differ. Expiration sweeps may queue multiple finalized flows; the batch
+limit bounds Python output, not the number of simultaneously live flows.
+
+For native-byte replay, `FrameReader(path).read_selected([ordinal, ...])`
+returns `(ordinal, time_ns, linktype, wirelen, frame_bytes)` for strictly
+increasing capture ordinals across calls (max 8192 per call). It does not
+repartition flows. Frame membership comes from the recorded native ordinals.
+
+Rebuild the binding after changing shared Rust sources. `API_VERSION=1` and
+`PcapReader` remain compatible with the existing packet-level integration;
+`FLOW_API_VERSION=1` gates the new API independently.

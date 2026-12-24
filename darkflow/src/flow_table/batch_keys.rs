@@ -1,6 +1,7 @@
 //! Orders endpoints in pairs while preserving the order of the input packets.
 
 #[cfg(target_arch = "x86_64")]
+#[path = "batch_keys/avx2.rs"]
 mod avx2;
 
 use crate::{flow_key::KeyOrientation, packet_features::PacketFeatures};

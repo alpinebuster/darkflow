@@ -11,6 +11,15 @@ mod packet_features;
 #[path = "../../darkflow/src/sequence_fields.rs"]
 mod sequence_fields;
 
+#[path = "../../darkflow/src/export_profile.rs"]
+mod export_profile;
+#[path = "../../darkflow/src/flow_table.rs"]
+mod flow_table;
+mod flows;
+mod native_flow;
+mod output;
+use flows::flow::Flow;
+
 use anyhow::{bail, Context};
 use capture_reader::{CaptureReader, CapturedPacket};
 use common::ip_protocol;
@@ -217,5 +226,8 @@ fn darkflow_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("API_VERSION", API_VERSION)?;
     m.add("FEATURE_NAMES", FEATURE_NAMES.to_vec())?;
     m.add_class::<PcapReader>()?;
+    m.add("FLOW_API_VERSION", 1)?;
+    m.add_class::<native_flow::FlowReader>()?;
+    m.add_class::<native_flow::FrameReader>()?;
     Ok(())
 }

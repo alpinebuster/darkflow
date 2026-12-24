@@ -38,14 +38,16 @@ pub(crate) struct CapturedPacket<'a> {
 /// truncated to microseconds and frames are cut to the snapshot length.
 ///
 /// The CLI warns on a truncated final record. Strict readers (the binding)
-/// report that as an error and use each pcapng interface's snaplen.
+/// use each pcapng interface's snaplen and report truncated EOF as an error,
+/// unless the native flow reader explicitly opts into recovering the prefix.
 pub(crate) struct CaptureReader {
     blocks: Box<dyn PcapReaderIterator + Send>,
     /// Complete bytes in the current window. Commit them before the next
     /// refill so a returned packet can borrow the underlying buffer.
     cursor: usize,
     format: CaptureFormat,
-    strict: bool,
+    allow_truncated_tail: bool,
+    truncated_tail_offset: Option<usize>,
 }
 
 enum CaptureFormat {
@@ -124,8 +126,20 @@ impl CaptureReader {
             blocks,
             cursor: 0,
             format,
-            strict,
+            allow_truncated_tail: !strict,
+            truncated_tail_offset: None,
         })
+    }
+
+    /// Recover only a parser-classified incomplete final record, while keeping
+    /// strict timestamp and per-interface snaplen semantics for complete frames.
+    pub(crate) fn recover_truncated_tail(mut self) -> Self {
+        self.allow_truncated_tail = true;
+        self
+    }
+
+    pub(crate) fn truncated_tail_offset(&self) -> Option<usize> {
+        self.truncated_tail_offset
     }
 
     /// The streaming parser handles refills, incomplete records and the
@@ -173,9 +187,10 @@ impl CaptureReader {
                 Err(PcapError::UnexpectedEof) => {
                     self.format
                         .check_truncated_record(self.blocks.data(), offset)?;
-                    if self.strict {
+                    if !self.allow_truncated_tail {
                         bail!("capture ends inside record at offset {offset}");
                     }
+                    self.truncated_tail_offset = Some(offset);
                     warn!(
                         "Capture file ends inside the record at offset {offset}; ignoring that record"
                     );

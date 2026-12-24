@@ -95,7 +95,12 @@ and one thread, not the CLI's parallel sharded export ordering.
 Timeouts are unsigned whole seconds with the CLI's strict `>` rule; zero is
 not a disabled timeout. The binding uses strict, linktype-aware PCAP/PCAPNG
 reading, including per-interface snaplen, unlike the CLI's more permissive
-frame/snaplen heuristics. Compare TCP/UDP-only ordinary captures with the same
+frame/snaplen heuristics. Like the CLI, FlowReader discards a parser-classified
+incomplete final record after the existing record checks, then exports all
+remaining flows. After `done=True`, `reader.truncated_tail_offset` is the byte
+offset of that discarded record, or `None` for a normal EOF. The statistics
+and ordinals count complete records only. Other parsing errors still raise
+`RuntimeError`; PcapReader and FrameReader keep strict EOF handling. Compare TCP/UDP-only ordinary captures with the same
 parameters for sequence parity; output ordering and unusual encapsulations
 may differ. Expiration sweeps may queue multiple finalized flows; the batch
 limit bounds Python output, not the number of simultaneously live flows.

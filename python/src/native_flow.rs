@@ -179,7 +179,9 @@ impl FlowReader {
         if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
             return Err(PyValueError::new_err("positive packet_limit and representable positive expiration_check_interval required"));
         }
-        let reader = CaptureReader::open_with_policy(path, true).map_err(py_error)?;
+        let reader = CaptureReader::open_with_policy(path, true)
+            .map_err(py_error)?
+            .recover_truncated_tail();
         let (sender, receiver) = mpsc::unbounded_channel();
         let table = FlowTable::new(active_timeout, idle_timeout, None, sender, expiration_check_interval);
         let runtime = Builder::new_current_thread().build().map_err(|e| py_error(e.into()))?;
@@ -187,6 +189,15 @@ impl FlowReader {
             stats: CaptureStats::default(), include_udp, packet_limit: packet_limit.unwrap_or(usize::MAX),
             interval_us: (expiration_check_interval * 1_000_000) as i64, next_check: None,
             last_timestamp: None, eof: false, failed: false }) })
+    }
+
+    /// Byte offset of the discarded incomplete final record, if encountered.
+    /// Query after done=true. Other capture errors still raise RuntimeError.
+    #[getter]
+    fn truncated_tail_offset(&self) -> PyResult<Option<usize>> {
+        let state = self.state.lock()
+            .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
+        Ok(state.reader.truncated_tail_offset())
     }
 
     /// Return (flows, cumulative capture statistics, done). An empty batch is

@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "darkflow"
-version = "1.1.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "arrow-array",

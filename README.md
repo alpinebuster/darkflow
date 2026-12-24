@@ -471,3 +471,9 @@ The [Tier 2 guide](docs/ethernet-gauntlet.md) covers paced pktgen,
 [tagged sessions](docs/ethernet-gauntlet.md#tcp-connection-turnover) and
 [Parquet verification](docs/ethernet-gauntlet.md#parquet-readback).
 See the [matched trials](docs/engineering-notes.md) for results by workload.
+
+## Offline Python binding
+
+The optional [PyO3 binding](python/README.md) exposes shared DarkFlow packet
+sequence fields and streaming PCAP/PCAPNG input to HyperTor, independently of
+the CLI/eBPF build.

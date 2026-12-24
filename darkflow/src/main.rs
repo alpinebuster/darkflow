@@ -1,4 +1,5 @@
 mod args;
+mod capture_reader;
 mod export_profile;
 mod flow_key;
 mod flow_table;
@@ -19,6 +20,7 @@ mod realtime;
 #[path = "realtime_stub.rs"]
 mod realtime;
 mod realtime_mode;
+mod sequence_fields;
 mod tests;
 mod tui;
 

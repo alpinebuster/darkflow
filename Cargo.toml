@@ -1,5 +1,6 @@
 [workspace]
 members = ["darkflow", "common", "xtask"]
+exclude = ["python"]
 resolver = "2"
 
 [workspace.dependencies]

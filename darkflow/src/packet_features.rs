@@ -24,6 +24,24 @@ pub const URG_FLAG: u8 = 0b00100000;
 pub const ECE_FLAG: u8 = 0b01000000;
 pub const CWR_FLAG: u8 = 0b10000000;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ApplicationProtocol {
+    Http,
+    Ftp,
+}
+
+impl ApplicationProtocol {
+    pub(crate) fn from_ports(source: u16, destination: u16) -> Option<Self> {
+        [destination, source]
+            .into_iter()
+            .find_map(|port| match port {
+                80 | 8000 | 8080 => Some(Self::Http),
+                21 => Some(Self::Ftp),
+                _ => None,
+            })
+    }
+}
+
 impl Default for PacketFeatures {
     fn default() -> Self {
         PacketFeatures {
@@ -288,7 +306,7 @@ fn extract_packet_features_transport(
                 if let Some(length) = end.checked_sub(start).filter(|_| start >= 20) {
                     features.data_length = length as u16;
                     if length <= 16 * 1024
-                        && crate::flows::features::application::ApplicationProtocol::from_ports(
+                        && ApplicationProtocol::from_ports(
                             features.source_port,
                             features.destination_port,
                         )

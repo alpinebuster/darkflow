@@ -4,10 +4,7 @@ use crate::{
         row::{Record, Value},
         util::FlowExpireCause,
     },
-    packet_features::{
-        PacketFeatures, ACK_FLAG, CWR_FLAG, ECE_FLAG, FIN_FLAG, PSH_FLAG, RST_FLAG, SYN_FLAG,
-        URG_FLAG,
-    },
+    packet_features::PacketFeatures,
 };
 
 #[derive(Clone)]
@@ -87,30 +84,22 @@ impl FlowFeature for PacketSequence {
         // Initialize the time of the first package
         let first = self.first_ts.get_or_insert(ts);
 
-        self.dirs.push(if fwd { 1 } else { -1 });
-        // Packet length
-        self.lens.push(i32::from(packet.length));
-
-        // Relative time
-        self.timestamps.push(ts.saturating_sub(*first));
-
-        // ===== TCP window =====
-        self.window.push(packet.window_size);
-
-        // ===== TCP flags =====
-        self.fin.push(u8::from(packet.has_flag(FIN_FLAG)));
-        self.syn.push(u8::from(packet.has_flag(SYN_FLAG)));
-        self.rst.push(u8::from(packet.has_flag(RST_FLAG)));
-        self.psh.push(u8::from(packet.has_flag(PSH_FLAG)));
-        self.ack.push(u8::from(packet.has_flag(ACK_FLAG)));
-        self.urg.push(u8::from(packet.has_flag(URG_FLAG)));
-        self.cwr.push(u8::from(packet.has_flag(CWR_FLAG)));
-        self.ece.push(u8::from(packet.has_flag(ECE_FLAG)));
-
-        // ===== IP =====
-        self.ttl.push(packet.ttl);
-        self.ip_df.push((packet.ip_flags >> 1) & 1);
-        self.ip_mf.push(packet.ip_flags & 1);
+        let row = crate::sequence_fields::sequence_row(packet, fwd, ts.saturating_sub(*first));
+        self.dirs.push(row[0] as i32);
+        self.lens.push(row[1] as i32);
+        self.timestamps.push(row[2]);
+        self.window.push(row[3] as u16);
+        self.fin.push(row[4] as u8);
+        self.syn.push(row[5] as u8);
+        self.rst.push(row[6] as u8);
+        self.psh.push(row[7] as u8);
+        self.ack.push(row[8] as u8);
+        self.urg.push(row[9] as u8);
+        self.cwr.push(row[10] as u8);
+        self.ece.push(row[11] as u8);
+        self.ttl.push(row[12] as u8);
+        self.ip_df.push(row[13] as u8);
+        self.ip_mf.push(row[14] as u8);
     }
 
     fn close(&mut self, _timestamp: i64, _cause: FlowExpireCause) {}
@@ -136,24 +125,7 @@ impl FlowFeature for PacketSequence {
     where
         Self: Sized,
     {
-        [
-            "pkt_dir_seq",
-            "pkt_len_seq",
-            "pkt_usec_seq",
-            "tcp_window_seq",
-            "fin_seq",
-            "syn_seq",
-            "rst_seq",
-            "psh_seq",
-            "ack_seq",
-            "urg_seq",
-            "cwr_seq",
-            "ece_seq",
-            "ttl_seq",
-            "ip_df_seq",
-            "ip_mf_seq",
-        ]
-        .join(",")
+        crate::sequence_fields::FEATURE_NAMES.join(",")
     }
 }
 

@@ -6,15 +6,17 @@ workspace/lockfile avoids linking the CLI, eBPF, and Arrow dependencies.
 The flow-level API uses the shared FlowTable with a minimal Tokio runtime.
 
 ```sh
-# From the DarkFlow repository root, with the desired Python 3.12+ environment active:
+# From the DarkFlow repository root, with the desired Python 3.11+ environment active:
 python -m pip install ./python
 python -c 'import darkflow_native as d; print(d.FEATURE_NAMES)'
 ```
 
 Maturin builds the `darkflow_native` extension with PyO3's CPython stable ABI
-(minimum Python 3.12). Build locally from the full checkout so shared Rust source
+(minimum Python 3.11). Build locally from the full checkout so shared Rust source
 files and the `common` crate are present. Use stable Rust as pinned by the root
-`rust-toolchain.toml`. No realtime prerequisites are needed.
+`rust-toolchain.toml`. No realtime prerequisites are needed. The same cp311-abi3 wheel can be
+installed in supported CPython 3.11 and newer environments; install it into
+each environment that runs extraction.
 
 ```python
 import darkflow_native as df

@@ -5,7 +5,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::{
-        flows::{flow::Flow, rusti_flow::RustiFlow, util::FlowExpireCause},
+        flows::{flow::Flow, rusti_flow::DarkFlow, util::FlowExpireCause},
         pcap::read_pcap_file,
     };
 
@@ -22,10 +22,10 @@ mod tests {
         row.split(',').count()
     }
 
-    async fn extract_fixture(name: &str) -> Vec<RustiFlow> {
-        let (tx, mut rx) = mpsc::channel::<RustiFlow>(64);
+    async fn extract_fixture(name: &str) -> Vec<DarkFlow> {
+        let (tx, mut rx) = mpsc::channel::<DarkFlow>(64);
 
-        read_pcap_file::<RustiFlow>(&fixture_path(name), tx, 1, 3600, 120, None, 60)
+        read_pcap_file::<DarkFlow>(&fixture_path(name), tx, 1, 3600, 120, None, 60)
             .await
             .expect("fixture pcap should parse successfully");
 
@@ -37,6 +37,34 @@ mod tests {
         flows
     }
 
+    /// Exported CSV rows of a fixture, sorted.
+    async fn exported_rows(name: &str) -> Vec<String> {
+        let mut rows: Vec<String> = extract_fixture(name).await.iter().map(Flow::dump).collect();
+        rows.sort();
+        rows
+    }
+
+    /// The fixtures from `scripts/generate_pcap_fixtures.py` re-encode the
+    /// packets of `nmap_tcp_syn_version.pcap`, so they must export its flows.
+    #[tokio::test]
+    async fn capture_format_variants_export_the_same_flows() {
+        let expected = exported_rows("nmap_tcp_syn_version.pcap").await;
+        assert_eq!(expected.len(), 17);
+
+        for name in [
+            "nmap_tcp_syn_version_nsec.pcap",
+            "nmap_tcp_syn_version_be.pcap",
+            "nmap_tcp_syn_version_two_if.pcapng",
+            "nmap_tcp_syn_version_be_binary_tsresol.pcapng",
+            "nmap_tcp_syn_version_sll.pcap",
+            "nmap_tcp_syn_version_vlan.pcap",
+            // Ends inside the record of one extra packet, which is dropped.
+            "nmap_tcp_syn_version_truncated.pcap",
+        ] {
+            assert_eq!(exported_rows(name).await, expected, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn tiny_concap_tcp_syn_fixture_extracts_expected_flows() {
         let flows = extract_fixture("nmap_tcp_syn_version.pcap").await;
@@ -46,13 +74,16 @@ mod tests {
         for flow in &flows {
             assert_eq!(
                 count_csv_fields(&flow.dump()),
-                count_csv_fields(&RustiFlow::get_features())
+                count_csv_fields(&DarkFlow::get_features())
             );
         }
 
         let established_http_flow = flows
             .iter()
-            .find(|flow| flow.basic_flow.flow_key == "192.168.126.228:54122-192.168.126.224:80-6")
+            .find(|flow| {
+                flow.basic_flow.flow_key().to_string()
+                    == "192.168.126.228:54122-192.168.126.224:80-6"
+            })
             .expect("expected established HTTP flow in fixture");
         assert_eq!(established_http_flow.packet_len_stats.flow_count(), 10);
         assert_eq!(
@@ -80,7 +111,9 @@ mod tests {
 
         let icmp_flow = flows
             .iter()
-            .find(|flow| flow.basic_flow.flow_key == "192.168.126.228:0-192.168.126.224:0-1")
+            .find(|flow| {
+                flow.basic_flow.flow_key().to_string() == "192.168.126.228:0-192.168.126.224:0-1"
+            })
             .expect("expected ICMP flow in fixture");
         assert_eq!(icmp_flow.packet_len_stats.flow_count(), 4);
         assert_eq!(icmp_flow.icmp_stats.get_type(), 8);
@@ -101,7 +134,7 @@ mod tests {
         for flow in &flows {
             assert_eq!(
                 count_csv_fields(&flow.dump()),
-                count_csv_fields(&RustiFlow::get_features())
+                count_csv_fields(&DarkFlow::get_features())
             );
         }
 
@@ -129,7 +162,10 @@ mod tests {
 
         let tcp_port_80_flow = flows
             .iter()
-            .find(|flow| flow.basic_flow.flow_key == "192.168.177.151:48385-192.168.126.204:80-6")
+            .find(|flow| {
+                flow.basic_flow.flow_key().to_string()
+                    == "192.168.177.151:48385-192.168.126.204:80-6"
+            })
             .expect("expected TCP port 80 response flow in fixture");
         assert_eq!(tcp_port_80_flow.packet_len_stats.flow_count(), 2);
         assert_eq!(
@@ -143,7 +179,9 @@ mod tests {
 
         let icmp_flow = flows
             .iter()
-            .find(|flow| flow.basic_flow.flow_key == "192.168.177.151:0-192.168.126.204:0-1")
+            .find(|flow| {
+                flow.basic_flow.flow_key().to_string() == "192.168.177.151:0-192.168.126.204:0-1"
+            })
             .expect("expected ICMP response flow in fixture");
         assert_eq!(icmp_flow.packet_len_stats.flow_count(), 22);
         assert_eq!(icmp_flow.packet_len_stats.fwd_packet_len.get_count(), 2);

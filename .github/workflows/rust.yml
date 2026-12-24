@@ -3,6 +3,8 @@ name: Rust Aya eBPF CI
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,53 +16,98 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Set up Rust
-      uses: dtolnay/rust-toolchain@nightly
-      with:
-        components: rust-src, clippy
+    - name: Check Tier 2 benchmark logic offline
+      working-directory: scripts/ethernet
+      run: python3 -B -m unittest test_calibrate test_benchmark
+
+    # rust-toolchain.toml files pin the userspace stable and eBPF nightly
+    # toolchains; install exactly those instead of a floating channel.
+    - name: Install pinned Rust toolchains
+      run: |
+        rustup toolchain install
+        (cd ebpf-ipv4 && rustup toolchain install)
+        (cd ebpf-ipv6 && rustup toolchain install)
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libpcap-dev zstd
-      
+        sudo apt-get install -y zstd
+
     - name: Install bpf-linker
       # Use the upstream binary; source builds require a matching system LLVM.
       run: |
-        curl -fL --retry 3 https://github.com/aya-rs/bpf-linker/releases/download/v0.11.1/bpf-linker-x86_64-unknown-linux-musl.tar.zst -o "$RUNNER_TEMP/bpf-linker.tar.zst"
+        curl -fL --retry 3 https://github.com/aya-rs/bpf-linker/releases/download/v0.12.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst -o "$RUNNER_TEMP/bpf-linker.tar.zst"
         tar --zstd -xf "$RUNNER_TEMP/bpf-linker.tar.zst" -C "$HOME/.cargo/bin"
         bpf-linker --version
 
-    - name: Build eBPF program ipv4
-      run: cargo xtask ebpf-ipv4
+    - name: Check formatting
+      run: cargo fmt --all -- --check
 
-    - name: Build eBPF program ipv6
-      run: cargo xtask ebpf-ipv6
+    - name: Build release with both embedded TC classifiers
+      run: |
+        cargo build --release --locked
+        for family in ipv4 ipv6; do
+          test -s target/release/build/darkflow-*/out/bpfel-unknown-none/release/darkflow-ebpf-$family
+        done
 
-    - name: Build userspace program
-      run: cargo build --verbose
+    # Opt-in experiments (docs/profiling/experiments.md) are not in default
+    # builds; build and test them here so they cannot break silently.
+    - name: Build the experimental eBPF object
+      working-directory: ebpf-ipv6
+      run: |
+        cargo build --locked --features xdp-experiment --bin darkflow-ebpf-ingress-experiment
 
     - name: Run Clippy
-      run: cargo clippy -p darkflow --all-targets -- -D warnings
+      run: cargo clippy --locked -p darkflow --all-targets -- -D warnings
 
+    - name: Run Clippy with portable experiments and profiling
+      run: cargo clippy --locked -p darkflow --all-targets --features profiling,io-uring-prefetch,experiment-deadline-index,staged-flow-lookup,deferred-biflow -- -D warnings
+
+    # Documentation is only published from main; pull requests just build it.
     - name: Fetch gh-pages branch
+      if: github.event_name == 'push'
       run: git fetch origin gh-pages:gh-pages
 
     - name: Backup custom index.html
+      if: github.event_name == 'push'
       run: |
         git checkout gh-pages
         mv index.html index.html.backup
         git checkout -
 
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --locked --verbose
+
+    - name: Test scalar and forward-only DarkFlow layouts
+      run: |
+        cargo test --locked -p darkflow --no-default-features
+        cargo test --locked -p darkflow --no-default-features --features compact-flow
+
+    - name: Check deferred and dense DarkFlow measurements with staged lookup
+      run: |
+        cargo clippy --locked -p darkflow --all-targets --features dense-biflow,staged-flow-lookup -- -D warnings
+        cargo test --locked -p darkflow --features deferred-biflow,staged-flow-lookup
+        cargo test --locked -p darkflow --features dense-biflow,staged-flow-lookup
+        cargo test --locked -p darkflow --features variable-biflow,staged-flow-lookup
+
+    - name: Check optional GPU adapter without CUDA
+      run: |
+        cargo clippy --locked -p darkflow --all-targets --features gpu-fold -- -D warnings
+        cargo test --locked -p darkflow --features gpu-fold,dense-biflow,staged-flow-lookup
+        cargo test --locked -p darkflow --features gpu-fold,sparse-biflow,staged-flow-lookup
+        cargo test --locked -p darkflow --features gpu-fold,variable-biflow,staged-flow-lookup
+
+    - name: Run tests with experiment features
+      run: cargo test --locked -p darkflow --features experiment-deadline-index,staged-flow-lookup
 
     - name: Generate documentation
-      run: cargo doc --no-deps
+      run: cargo doc --locked --no-deps
 
     - name: Restore custom index.html
+      if: github.event_name == 'push'
       run: mv index.html.backup target/doc/index.html
 
     - name: Push docs to gh-pages
+      if: github.event_name == 'push'
       uses: peaceiris/actions-gh-pages@v4
       with:
         github_token: ${{ secrets.GITHUB_TOKEN }}

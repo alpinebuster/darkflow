@@ -1,0 +1,74 @@
+# DarkFlow realtime capture on one interface: darkflow@<interface>.service.
+# The installer replaces @BINDIR@ and @LIBDIR@ with the install prefix paths.
+#
+# Required: /etc/darkflow/<interface>.toml (start from
+#           share/darkflow/config.toml.example).
+# Optional: /etc/darkflow/<interface>.env (start from
+#           share/darkflow/environment.example).
+# Relative export paths are written to /var/lib/darkflow/<interface>/.
+
+[Unit]
+Description=DarkFlow realtime flow extraction on %i
+Documentation=https://github.com/idlab-discover/DarkFlow
+Wants=network-online.target
+After=network-online.target
+# Stop retrying a unit that keeps failing, such as one without a config file.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Environment=RUST_LOG=info
+Environment=DARKFLOW_REALTIME_ARGS=
+EnvironmentFile=-/etc/darkflow/%i.env
+ConfigurationDirectory=darkflow
+ConfigurationDirectoryMode=0755
+StateDirectory=darkflow/%i
+WorkingDirectory=%S/darkflow/%i
+
+# darkflow would otherwise try to create a default config, and refuse to
+# start without the installed eBPF objects; fail early with a clear unit log.
+ExecStartPre=test -r /etc/darkflow/%i.toml
+ExecStartPre=test -r @LIBDIR@/darkflow/darkflow-ebpf-ipv4
+ExecStartPre=test -r @LIBDIR@/darkflow/darkflow-ebpf-ipv6
+ExecStart=@BINDIR@/darkflow --config-file /etc/darkflow/%i.toml realtime $DARKFLOW_REALTIME_ARGS %i
+
+# Realtime capture flushes open flows and the output writer only on SIGINT.
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5s
+
+# Loading tc classifiers and reading their ring buffers needs CAP_BPF,
+# CAP_NET_ADMIN and CAP_PERFMON. --promiscuous also opens a packet socket,
+# which needs CAP_NET_RAW and AF_PACKET; that socket receives no packets.
+# The process runs as a transient user.
+DynamicUser=yes
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_NET_RAW CAP_PERFMON
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_NET_RAW CAP_PERFMON
+LimitMEMLOCK=infinity
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET
+SystemCallArchitectures=native
+SystemCallFilter=@system-service bpf perf_event_open
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

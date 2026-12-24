@@ -1,45 +1,47 @@
+use crate::flows::row::Record;
 use crate::{flows::util::FlowExpireCause, packet_features::PacketFeatures};
 
-use super::util::{FeatureStats, FlowFeature};
+use super::{
+    directional_stats::DirectionalStats,
+    util::{FeatureStats, FlowFeature},
+};
 
 #[derive(Clone)]
 pub struct HeaderLengthStats {
-    pub header_len: FeatureStats,
-    pub fwd_header_len: FeatureStats,
-    pub bwd_header_len: FeatureStats,
+    lengths: DirectionalStats,
 }
 
 impl HeaderLengthStats {
+    #[cfg(feature = "compact-flow")]
+    pub(super) fn constant(length: u8, fwd: i64, bwd: i64) -> Self {
+        Self {
+            lengths: DirectionalStats::Constant {
+                value: u16::from(length),
+                fwd,
+                bwd,
+            },
+        }
+    }
+
     pub fn new() -> Self {
-        HeaderLengthStats {
-            header_len: FeatureStats::new(),
-            fwd_header_len: FeatureStats::new(),
-            bwd_header_len: FeatureStats::new(),
+        Self {
+            lengths: DirectionalStats::new(),
         }
     }
 }
 
 impl FlowFeature for HeaderLengthStats {
     fn update(&mut self, packet: &PacketFeatures, is_forward: bool, _last_timestamp_us: i64) {
-        self.header_len.add_value(packet.header_length as f64);
-        if is_forward {
-            self.fwd_header_len.add_value(packet.header_length as f64);
-        } else {
-            self.bwd_header_len.add_value(packet.header_length as f64);
-        }
+        self.lengths
+            .add_value(u16::from(packet.header_length), is_forward);
     }
 
     fn close(&mut self, _last_timestamp_us: i64, _cause: FlowExpireCause) {
         // No active state to close
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{}",
-            self.header_len.dump_values(),
-            self.fwd_header_len.dump_values(),
-            self.bwd_header_len.dump_values(),
-        )
+    fn write_fields(&self, output: &mut impl Record) {
+        self.lengths.write_fields(output);
     }
 
     fn headers() -> String {

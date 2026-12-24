@@ -4,10 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-aya-ebpf = "0.1.1"
-aya-log-ebpf = "0.1.0"
+aya-ebpf = "0.3.0"
 common = { path = "../common" }
-network-types = "0.0.7"
+zerocopy = { version = "0.8.63", default-features = false }
 
 [[bin]]
 name = "darkflow-ebpf-ipv4"

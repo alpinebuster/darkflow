@@ -1,4 +1,5 @@
-use pnet::packet::ip::IpNextHeaderProtocols;
+use crate::flows::row::Record;
+use common::ip_protocol;
 
 use crate::{
     flows::util::FlowExpireCause,
@@ -15,10 +16,10 @@ struct AckObservation {
 
 #[derive(Clone)]
 pub struct TcpQualityStats {
-    pub fwd_duplicate_ack_count: u32,
-    pub bwd_duplicate_ack_count: u32,
-    pub fwd_zero_window_count: u32,
-    pub bwd_zero_window_count: u32,
+    pub fwd_duplicate_ack_count: i64,
+    pub bwd_duplicate_ack_count: i64,
+    pub fwd_zero_window_count: i64,
+    pub bwd_zero_window_count: i64,
     last_fwd_ack: Option<AckObservation>,
     last_bwd_ack: Option<AckObservation>,
 }
@@ -36,14 +37,21 @@ impl TcpQualityStats {
     }
 
     fn is_duplicate_ack_candidate(packet: &PacketFeatures) -> bool {
-        packet.protocol == IpNextHeaderProtocols::Tcp.0
-            && packet.flags == ACK_FLAG
-            && packet.data_length == 0
+        packet.protocol == ip_protocol::TCP && packet.flags == ACK_FLAG && packet.data_length == 0
+    }
+
+    #[cfg(feature = "compact-biflow")]
+    pub(in crate::flows) fn has_candidate(&self, forward: bool) -> bool {
+        if forward {
+            self.last_fwd_ack.is_some()
+        } else {
+            self.last_bwd_ack.is_some()
+        }
     }
 
     fn update_duplicate_ack_state(
         last_ack: &mut Option<AckObservation>,
-        duplicate_ack_count: &mut u32,
+        duplicate_ack_count: &mut i64,
         packet: &PacketFeatures,
     ) {
         if !Self::is_duplicate_ack_candidate(packet) {
@@ -68,7 +76,7 @@ impl TcpQualityStats {
 
 impl FlowFeature for TcpQualityStats {
     fn update(&mut self, packet: &PacketFeatures, is_forward: bool, _last_timestamp_us: i64) {
-        if packet.protocol != IpNextHeaderProtocols::Tcp.0 {
+        if packet.protocol != ip_protocol::TCP {
             return;
         }
 
@@ -97,16 +105,13 @@ impl FlowFeature for TcpQualityStats {
         // No active state to close.
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{},{},{},{}",
-            self.fwd_duplicate_ack_count + self.bwd_duplicate_ack_count,
-            self.fwd_duplicate_ack_count,
-            self.bwd_duplicate_ack_count,
-            self.fwd_zero_window_count + self.bwd_zero_window_count,
-            self.fwd_zero_window_count,
-            self.bwd_zero_window_count,
-        )
+    fn write_fields(&self, output: &mut impl Record) {
+        output.field(self.fwd_duplicate_ack_count + self.bwd_duplicate_ack_count);
+        output.field(self.fwd_duplicate_ack_count);
+        output.field(self.bwd_duplicate_ack_count);
+        output.field(self.fwd_zero_window_count + self.bwd_zero_window_count);
+        output.field(self.fwd_zero_window_count);
+        output.field(self.bwd_zero_window_count);
     }
 
     fn headers() -> String {

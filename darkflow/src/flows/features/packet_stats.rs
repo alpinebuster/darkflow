@@ -1,18 +1,19 @@
+use crate::flows::row::Record;
 use crate::{flows::util::FlowExpireCause, packet_features::PacketFeatures};
 
-use super::util::{push_csv_display, FeatureStats, FlowFeature};
+use super::util::{FeatureStats, FlowFeature};
 
 #[derive(Clone)]
 pub struct PacketLengthStats {
-    pub fwd_packet_len: FeatureStats,
-    pub bwd_packet_len: FeatureStats,
+    pub fwd_packet_len: FeatureStats<u16>,
+    pub bwd_packet_len: FeatureStats<u16>,
 }
 
 impl PacketLengthStats {
     pub fn new() -> Self {
         PacketLengthStats {
-            fwd_packet_len: FeatureStats::new(),
-            bwd_packet_len: FeatureStats::new(),
+            fwd_packet_len: FeatureStats::for_u16(),
+            bwd_packet_len: FeatureStats::for_u16(),
         }
     }
 
@@ -56,7 +57,7 @@ impl PacketLengthStats {
         self.fwd_packet_len.get_total() + self.bwd_packet_len.get_total()
     }
 
-    pub fn flow_count(&self) -> u32 {
+    pub fn flow_count(&self) -> i64 {
         self.fwd_packet_len.get_count() + self.bwd_packet_len.get_count()
     }
 
@@ -98,9 +99,9 @@ impl PacketLengthStats {
 impl FlowFeature for PacketLengthStats {
     fn update(&mut self, packet: &PacketFeatures, is_forward: bool, _last_timestamp_us: i64) {
         if is_forward {
-            self.fwd_packet_len.add_value(packet.length as f64);
+            self.fwd_packet_len.add_value(packet.length);
         } else {
-            self.bwd_packet_len.add_value(packet.length as f64);
+            self.bwd_packet_len.add_value(packet.length);
         }
     }
 
@@ -108,33 +109,17 @@ impl FlowFeature for PacketLengthStats {
         // No active state to close
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{},{},{},{},{},{},{},{}",
-            self.flow_count(),
-            self.flow_total(),
-            self.flow_mean(),
-            self.flow_max(),
-            self.flow_min(),
-            self.flow_std(),
-            self.fwd_packet_len.get_count(),
-            self.bwd_packet_len.get_count(),
-            self.fwd_packet_len.dump_values(),
-            self.bwd_packet_len.dump_values(),
-        )
-    }
-
-    fn append_to_csv(&self, output: &mut String) {
-        push_csv_display(output, self.flow_count());
-        push_csv_display(output, self.flow_total());
-        push_csv_display(output, self.flow_mean());
-        push_csv_display(output, self.flow_max());
-        push_csv_display(output, self.flow_min());
-        push_csv_display(output, self.flow_std());
-        push_csv_display(output, self.fwd_packet_len.get_count());
-        push_csv_display(output, self.bwd_packet_len.get_count());
-        self.fwd_packet_len.append_csv_values(output);
-        self.bwd_packet_len.append_csv_values(output);
+    fn write_fields(&self, output: &mut impl Record) {
+        output.field(self.flow_count());
+        output.field(self.flow_total());
+        output.field(self.flow_mean());
+        output.field(self.flow_max());
+        output.field(self.flow_min());
+        output.field(self.flow_std());
+        output.field(self.fwd_packet_len.get_count());
+        output.field(self.bwd_packet_len.get_count());
+        self.fwd_packet_len.write_fields(output);
+        self.bwd_packet_len.write_fields(output);
     }
 
     fn headers() -> String {

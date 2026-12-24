@@ -1,10 +1,10 @@
 # Darkflow (DF)
 
-一个基于 [RustiFlow](https://github.com/idlab-discover/RustiFlow) 的暗网 ([Tor](https://spec.torproject.org/)) 流量特征高性能提取工具。
+一个基于 [DarkFlow](https://github.com/idlab-discover/DarkFlow) 的暗网 ([Tor](https://spec.torproject.org/)) 流量特征高性能提取工具。
 
 ## 概述
 
-基于 Rust 编程语言与 eBPF（Extended Berkeley Packet Filter）技术构建，在大规模网络流量处理场景下展现出卓越的处理性能与高吞吐能力。针对离线流量分析需求，系统还集成了高性能的 PCAP 文件解析模块，能够高效完成已采集网络流量数据的读取与处理。此外，系统提供多种预定义特征提取方案 (cic、cidds、nfstream、rustiflow)，并支持用户根据具体研究需求构建自定义特征集 (darkflow、lexnetflow)，从而满足不同网络分析任务的灵活性与可扩展性要求。
+基于 Rust 编程语言与 eBPF（Extended Berkeley Packet Filter）技术构建，在大规模网络流量处理场景下展现出卓越的处理性能与高吞吐能力。针对离线流量分析需求，系统还集成了高性能的 PCAP 文件解析模块，能够高效完成已采集网络流量数据的读取与处理。此外，系统提供多种预定义特征提取方案 (cic、cidds、nfstream、darkflow)，并支持用户根据具体研究需求构建自定义特征集 (darkflow、lexnetflow)，从而满足不同网络分析任务的灵活性与可扩展性要求。
 
 我们还提供了一个用于批量处理大规模数据集的脚本，能够自动遍历 PCAP/PCAPNG 流量文件并调用 `darkflow` 进行特征提取。在实现上，脚本基于 `ProcessPoolExecutor` 构建多进程并行处理机制，通过设置 worker 数量充分利用多核 CPU 资源，从而显著提升整体处理效率与吞吐能力，适用于大规模网络流量数据的特征工程与数据集构建任务。
 

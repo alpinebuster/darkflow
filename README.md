@@ -1,412 +1,457 @@
-# Darkflow (DF)
+# Darkflow
 
-A DarkNet ([Tor](https://spec.torproject.org/)) Traffic Feature Extraction Tool based on [RustiFlow](https://github.com/idlab-discover/RustiFlow). This tool is engineered for robust and efficient feature extraction, particularly for applications such as network intrusion detection systems, among others. Leveraging Rust language and eBPF, it excels in processing high volumes of network traffic with remarkable speed and throughput. (When your traffic is already captured, don't worry! It also has a build in pcap reader which is also amazingly fast.) With various pre-defined feature sets and the ability to create custom feature sets, DF offers a versatile solution for network security applications.
+DarkFlow reconstructs bidirectional network flows and extracts per-flow
+features for intrusion detection research and dataset generation. It reads
+pcap and pcapng files offline. On Linux it can also capture live traffic
+through eBPF classifiers built with [Aya](https://aya-rs.dev/). Both modes feed
+the same flow table, so their flow semantics match.
 
-> For the Chinese version, please visit [中文版本（ZH）](./README-zh.md)
+## Quick start
 
-## Key Features
+After installing the [build prerequisites](#prerequisites), run
+`cargo build --release` and use `target/release/darkflow`. The standard
+build needs no feature flags. Realtime capture requires Linux and capture
+privileges. The examples below assume the binary is on your PATH.
 
-- **High Throughput:** Utilizes Rust and the [Aya](https://aya-rs.dev/) library for eBPF program compilation and execution, ensuring exceptional performance and resource efficiency.
-- **Versatile Feature Sets:** Offers a variety of pre-defined feature sets (flows) and the flexibility to create custom feature sets tailored to specific requirements. An example of the custom flow is shown [here](./darkflow/src/flows/custom_flow.rs).
-- **Pcap File Support:** Facilitates packet analysis from pcap files, compatible with both Linux and Windows generated files.
-- **Diverse Output Options:** Features can be outputted to the console, a CSV file, or other formats with minimal effort.
-- **Richer TCP Quality Signals:** The RustiFlow feature set exports duplicate ACK counts, zero-window observations, and TCP close style in addition to the existing lifecycle and retransmission fields.
-- **Endpoint-Aware IP Context:** The RustiFlow feature set exports `ip_version`, endpoint IP scope, and coarse `path_locality` derived from normalized addresses without expanding the eBPF event payload.
+```bash
+darkflow -f darkflow pcap trace.pcap                            # writes output.parquet
+darkflow -f darkflow -o csv --header pcap trace.pcap           # writes output.csv
+sudo darkflow -f darkflow realtime eth0                        # Ctrl-C flushes and finalizes
+darkflow -c config.toml pcap trace.pcap                          # settings from a config file
+darkflow                                                         # interactive TUI
+```
+
+See the [configuration guide](docs/configuration.md) for deployment choices, advanced settings and measurements.
 
 ## Feature sets
 
-See the [wiki](./docs/wiki/Home.md) for the different feature sets available.
+Select a set with `-f`.
 
-## Supported Packet/Header Coverage
+| Set | Columns | Notes |
+| --- | ---: | --- |
+| `basic` | 10 | Flow key, timestamps, duration, and expiration cause |
+| `cic` | 100 | CICFlowMeter-style |
+| `cidds` | 10 | CIDDS-style |
+| `nfstream` | 71 | NFStream-inspired |
+| `unsw-nb15` | 47 | [UNSW-NB15-inspired](docs/unsw-nb15.md) |
+| `darkflow`  | - | Represents the sequential traffic features |
+| `rustiflow` | 203 | Everything, including TCP quality signals (duplicate ACKs, zero windows, close style), retransmissions, and IP version, scope, and path locality |
+| `custom` | — | Your own; start from [`custom_flow.rs`](darkflow/src/flows/custom_flow.rs) |
 
-Darkflow currently extracts flows from the following protocol/header combinations:
+`--drop-contaminant-features` removes raw identifiers such as exact IPs and
+ports, so a model cannot learn shortcuts from them.
+
+### UNSW-NB15
+
+```bash
+darkflow -f unsw-nb15 -o csv --header --export-path unsw.csv pcap trace.pcap
+```
+
+Use `features = "UnswNb15"` in TOML. The profile exports the 47 feature
+columns from the full dataset schema. The clean projection has 39 columns.
+Offline capture provides HTTP and FTP metadata for supported plaintext
+sessions. Live capture provides connection history and header-derived fields.
+See the [feature definitions and compatibility notes](docs/unsw-nb15.md).
+
+## Output
+
+| `-o` | Result |
+| --- | --- |
+| `parquet` (default) | Typed, Snappy-compressed Apache Parquet. Without `--export-path` it writes `output.parquet` and refuses to overwrite an existing one. An explicit path is overwritten. |
+| `csv` | Defaults to `output.csv` with the same overwrite rules as Parquet. Add `--header` for a header row. |
+| `print` | Console output. `--header` applies. |
+
+Parquet embeds the feature names and types, even for empty captures. Fields
+shown as UTC dates in CSV are UTC microsecond timestamps in Parquet. Sorted
+offline exports are deterministic across runs and thread counts.
+
+## Command-line reference
+
+`darkflow --help` and `darkflow <command> --help` give the full text.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `-f, --features` | required without `-c` | Feature set |
+| `-c, --config-file` | | Load settings from a TOML file |
+| `--active-timeout` | 3600 s | Maximum flow lifetime |
+| `--idle-timeout` | 120 s | Maximum gap without packets |
+| `--early-export N` | off | Cumulative snapshot every N s per flow; see [Early export](#early-export) |
+| `--expiration-check-interval` | 60 s | How often the flow table is swept |
+| `--threads` | realtime 12, pcap 5 | Flow-table workers, capped at the logical CPU count |
+| `-o, --output` | `parquet` | `parquet`, `csv`, or `print` |
+| `--export-path` | `output.parquet` or `output.csv` | Output file |
+| `--header` | off | Header row for CSV and console output |
+| `--drop-contaminant-features` | off | Omit raw identifiers |
+| `--packet-graph` | off | Live packet graph during realtime file exports |
+
+Commands:
+
+- `pcap <path>` reads a classic pcap or pcapng file.
+- `realtime <interface> [--ingress-only] [--promiscuous]` captures live traffic.
+- `replay-bench` benchmarks the realtime userspace pipeline; see [Replay benchmark](#replay-benchmark).
+
+## Flow semantics
+
+### Packet coverage
 
 | Layer | Offline pcap | Realtime eBPF |
 | --- | --- | --- |
 | Link | Ethernet, Linux cooked capture, 802.1Q VLAN | Ethernet |
-| Network | IPv4, IPv6 | IPv4, IPv6 |
-| IPv6 extras | Extension headers supported before transport parsing | Extension headers supported before transport parsing |
+| Network | IPv4, IPv6 with extension headers | IPv4, IPv6 with extension headers |
 | Transport | TCP, UDP, ICMP, ICMPv6 | TCP, UDP, ICMP, ICMPv6 |
 
-Notes:
+Both modes skip non-initial IPv4 and IPv6 fragments, which lack a transport
+header. Initial fragments are used, and nothing is reassembled. IPv6 ESP is
+skipped because its payload is encrypted. Timestamp and packet-length sources
+can differ slightly between offline and realtime input.
 
-- Realtime support is Linux-only.
-- Offline and realtime aim to expose the same flow semantics, but timestamp and packet-length sources can differ slightly.
-- Realtime VLAN parsing is not implemented yet.
+### Capture files
 
-## Architecture
+DarkFlow reads files with a pure-Rust reader and reproduces libpcap's default
+microsecond behavior. A file that ends inside a record is read up to that
+record, with a warning. A corrupt record, an invalid timestamp fraction, or an
+out-of-range timestamp stops the read with an error naming the file offset.
+DarkFlow finishes exporting earlier packets and exits with a nonzero status
+on a read error. A successful read requires all flow workers to finish and
+their combined packet count to match the number of decoded packets.
 
-```
-project/
-├─ common/             # Shared data structures
-│  ├─ Cargo.toml
-│  └─ src/lib.rs       # `EbpfEventIp*`
-│
-├─ darkflow/           # User-space loader crate
-│  ├─ Cargo.toml
-│  └─ src/main.rs      # Loader code
-│  └─ ...
-│
-├─ ebpf-ipv4/          # Kernel eBPF crate (IPv4)
-│  ├─ Cargo.toml
-│  └─ src/main.rs      # `#[no_std]` `#[no_main]` eBPF program
-├─ ebpf-ipv6/          # Kernel eBPF crate (IPv6)
-│  ├─ Cargo.toml
-│  └─ src/main.rs      # `#[no_std]` `#[no_main]` eBPF program
-│
-├─ xtask/              # Project automation crate
-│  ├─ Cargo.toml
-│  └─ src/main.rs      # Custom tasks (Workflow for eBPF compilation)
-│  └─ ...
-```
+### TCP lifecycle
 
-### Realtime processing
+- A flow first seen as a SYN-ACK takes that packet's destination as the
+  forward endpoint. Otherwise the first packet's source is forward.
+- Handshake and FIN acknowledgments tolerate reordering, using wrapping TCP
+  sequence arithmetic.
+- `four_way_fin` includes three-segment closes (FIN, FIN|ACK, ACK).
+  `simultaneous_fin` requires both FINs to carry ACKs that do not cover the
+  peer's FIN.
+- Packets that arrive after a flow was exported start a new flow, so observed
+  packet counts are preserved. This includes retransmitted FINs.
+- On TCP termination or reset, DarkFlow and CIC include the terminating
+  packet, the last active interval and any final qualifying bulk in the
+  exported record. Earlier versions could omit that interval and bulk.
+- Retransmission counters keep at most 1,024 merged sequence ranges per
+  direction and evict the lowest first. Retransmissions that overlap only
+  evicted history can be missed. This is not full stream reassembly.
+
+### Timing
+
+- Durations use the earliest and latest observed timestamps.
+- IATs follow processing order against a nondecreasing reference. A late packet
+  adds a zero interval. Chronological order is not reconstructed.
+- Idle periods are gaps above five seconds between packets of the same flow.
+  Trailing silence before expiration or shutdown is not counted.
+- Bulks need at least four nonzero-length packets, and a gap of more than one
+  second ends one. Durations are fractional milliseconds and rates are bytes
+  per second. A bulk with identical timestamps exports a rate of zero, which
+  shows up as a positive bulk count with zero duration.
+- These rules apply to both offline and realtime input.
+
+### Early export
+
+`--early-export N` emits cumulative snapshots of long-lived flows before their
+final row:
+
+- Snapshots follow a fixed schedule at N, 2N and subsequent intervals
+  after the first packet received for that flow. A late packet can change
+  the reported start time without shifting this schedule. The first packet
+  at or after a boundary triggers one snapshot, even after several quiet
+  intervals.
+- Each snapshot is closed like a final row but has `flow_expire_cause` `None`.
+  The flow stays open, and its final row repeats everything.
+- `N` must be at least 1 and smaller than `--active-timeout`.
+
+## Realtime capture
+
+Realtime capture is Linux-only and needs root or `CAP_BPF`, `CAP_NET_ADMIN` and
+`CAP_PERFMON`. It attaches tc classifiers for ingress and, unless
+`--ingress-only` is given, egress. It detaches them on exit.
 
 ![DF Architecture Realtime](./docs/figures/realtime.png)
 
-### Offline PCAP processing
+Ctrl-C detaches the capture hooks, drains queued events, and finalizes the
+export. A busy capture can take time to finish writing. DarkFlow reports an
+error if a flow worker fails or if the counts of kernel submissions, decoded
+events and packets processed by the flow workers disagree.
+When updating a manual installation, update the executable before replacing
+the eBPF objects.
 
-![DF Architecture Offline](./docs/figures/offline.png)
+Run `python3 docs/profiling/nic_inventory.py INTERFACE` in the capture
+namespace for a read-only [NIC inventory](docs/profiling/README.md#hardware-inventory-and-capture-accounting).
+Missing fields mean unknown. Veth speed is a software readback.
 
-## Using the release binary
+### Promiscuous capture
 
-Copy the darkflow binary that you can find in this repo in releases to a location of your choice or to the `/usr/local/bin` folder.
-If it does not have the right permissions, you can run the following command:
+A physical NIC drops unicast frames addressed to other MAC addresses. On a tap,
+SPAN/mirror port, or backbone link, pass `--promiscuous`. DarkFlow joins a
+promiscuous membership on a packet socket rather than setting the interface's
+`PROMISC` flag. The kernel releases the membership when DarkFlow exits, even
+on a crash, and a `promisc on` set by an operator stays in place. This needs
+`CAP_NET_RAW` and the `AF_PACKET` socket family. Config files do not store the
+flag, so pass it on the command line or in `DARKFLOW_REALTIME_ARGS`.
 
-```bash
-chmod +x /path/to/darkflow
-```
+### Direct hardware receive experiment
 
-### Using commands
+On an isolated Linux mlx5 test port, the optional [verbs receiver](docs/profiling/verbs.md)
+can steer unicast IP traffic directly to pinned host workers. **It diverts
+traffic away from the kernel. Keep it off management and service interfaces.**
+Build with `--features verbs-ingress`, set `DARKFLOW_EXPERIMENT_INGRESS=verbs`
+and select 1 to 32 workers with `--threads` and `--ingress-only`.
+For close control exchanges, `DARKFLOW_VERBS_REORDER_NS=1024` enables
+bounded ordering by hardware timestamp. The default is completion order.
+On x86-64 mlx5 hosts, `DARKFLOW_VERBS_STRIDING=1048576x64` enables
+[multi-packet receive queues](docs/profiling/verbs.md#multi-packet-receive-queues)
+with one hardware timestamp per frame. For larger bursts,
+`DARKFLOW_VERBS_STRIDING=2097152x64` doubles the packet and completion
+storage per queue. Check available locked memory and measure packet age.
 
-You can then run the binary with the following commands displayed on the [help menu](#usage-instructions).
+### Tuning and experiments
 
-### Using the tui interface
+The default DarkFlow exporter handles ordered two-way TCP and UDP and
+expands to general state as needed. For a dedicated high-cardinality
+one-way UDP workload, see the [layout measurements](docs/configuration.md#build-and-state).
 
-If you want a more graphical interface, you can use the tui interface by just running `darkflow` without any arguments. This will open a field where you can enter a configuration file you want to edit or you can choose to start new. After that, the following interface will show up:
+For many simultaneous two-way flows, try the experimental
+[deferred measurements](docs/profiling/experiments.md#deferred-measurements)
+with `cargo build --release --features deferred-biflow`. This batches up to
+16 observations per tuple and stores original endpoints separately. It
+changes when statistics are calculated and keeps the full CSV and Parquet
+schemas. TCP teardown and expiry stay immediate.
 
-> **NOTE:** When using the save button, you will be prompted for a filename. You can reuse this file with following command:
+For larger tables, `--features dense-biflow,staged-flow-lookup` puts the
+full lookup key and frequently updated state in a 128-byte entry on x86-64.
+See [dense bidirectional state](docs/profiling/experiments.md#dense-bidirectional-state)
+for memory costs, latency and how to enable staged lookup.
 
-```bash
-darkflow --config-file <filename> realtime <interface> [--only-ingress]
-```
+For flows with gaps, retransmissions or sequence wrap, the experimental
+[`sparse-biflow`](docs/profiling/experiments.md#sparse-tcp-history) layout
+can retain the dense measurements alongside ordinary TCP range history.
+For changing advertised windows or TCP options, try
+[`variable-biflow`](docs/profiling/experiments.md#variable-tcp-windows-and-headers).
+It includes sparse sequence tracking and allocates extra statistics
+only for the measurements that vary.
 
-```bash
-# e.g. `./target/release/darkflow -c ./config.toml pcap ./t.pcap`
-darkflow -c <filename> pcap <path to pcap file>
-```
+On Linux x86-64, the experimental [GPU fold worker](docs/profiling/experiments.md#gpu-fold-worker)
+can process ordered measurement batches from either layout. Build with
+`--features gpu-fold` and supply a positive `DARKFLOW_GPU_SLOTS` and an
+absolute `DARKFLOW_GPU_LIBRARY` path to enable it. Cargo needs no CUDA
+installation. Leave the feature out for a CPU-only build.
 
-> After saving the configuration file, you can safely reset without changing the configuration file.
+The [runtime inventory](docs/configuration.md#runtime-inventory) covers
+queue limits, [event-ring sizing](docs/configuration.md#sizing-event-rings),
+profiling and [experimental backends](docs/profiling/experiments.md).
+Use `RUST_LOG=info` to see the selected TC objects and queue settings.
 
-### Using the configuration file
+## Configuration file and TUI
 
-This is an example of a configuration file that you can use to run the tool with the `--config-file` option.
+A minimal file contains only `[config]` and `features = "Darkflow"` on
+separate lines. Omitted settings use the CLI defaults. Use `-c` in place
+of all other global options. Combining them now reports an error because
+previous versions silently ignored the CLI values. Capture options such
+as `realtime eth0 --ingress-only` still apply.
 
 ```toml
 [config]
-features = "Darkflow"    # FlowType can be one of: Basic, CIC, CIDDS, Nfstream, RustiFlow, DarkFlow, Custom
-active_timeout = 3600    # Maximum time a flow is allowed to last in seconds
-idle_timeout = 120       # Maximum time with no packets for a flow in seconds
-early_export = 300       # Optional, print interval for open flows in seconds
-threads = 4              # Number of threads to use for processing packets, optional
+features = "Darkflow"
+active_timeout = 3600
+idle_timeout = 120
+early_export = 10               # optional
 expiration_check_interval = 60
+# threads = 8                   # omit for automatic selection
 
 [output]
-output = "Csv"                    # OutputMethodType can be one of: Print, Csv
-export_path = "output.csv"        # Path for output if method is Csv
-header = true                     # Whether to export the feature header
-drop_contaminant_features = false # Whether to drop contaminant features
+output = "Parquet"              # Parquet, Csv, or Print
+export_path = "flows.parquet"
+header = false
+drop_contaminant_features = true
+packet_graph = false
 ```
 
-For realtime CSV exports, the live packet graph is now off by default so the
-standard CLI path keeps the best throughput-oriented behavior. Enable it only
-when you want the graph:
+Running `darkflow` without arguments opens a TUI that edits and saves these
+files. Use the saved file with `darkflow -c <file> pcap ...` or
+`darkflow -c <file> realtime <interface>`.
 
-```toml
-[output]
-packet_graph = true
-```
+## Installing a release
 
-or with:
+Every release channel installs the same bundle,
+`darkflow-<version>-x86_64-linux.tar.gz`. It contains the binary, both eBPF
+objects, a systemd template unit, example configuration, `install.sh`, a build
+`MANIFEST`, and `SHA256SUMS`. Bundles need x86_64 Linux with glibc 2.36 or
+newer (Debian bookworm, Ubuntu 24.04 and later) and an x86-64-v3 CPU (Intel
+Haswell, AMD Zen, or newer).
 
 ```bash
-darkflow ... -o csv --export-path out.csv --packet-graph realtime <interface>
+tar -xzf darkflow-<version>-x86_64-linux.tar.gz
+sudo sh darkflow-<version>-x86_64-linux/install.sh            # into /usr/local
+sudo sh darkflow-<version>-x86_64-linux/install.sh --prefix /opt/darkflow
+cd /usr/local && sha256sum -c share/darkflow/INSTALLED.sha256  # verify later
 ```
 
-## Using the Container
+The installer checks the bundle and refuses an unsupported CPU. It never writes
+to `/etc`. Set `DARKFLOW_EBPF_DIR` to override embedded and installed objects.
+A missing file in that directory is an error.
 
-Make sure that you don't use docker desktop and that you don't have it installed on your machine. If you have this setup, it will not work as intended as the `--network host` will not link the container to the host network, but to the network of a VM that docker desktop uses.
+### Debian package
 
-- **Build the Container**:
+`debian/` repackages a bundle into `/usr` without rebuilding. The bundle
+version must match `debian/changelog`, and the bundle must be built on
+bookworm.
 
-  ```bash
-  docker build -t darkflow .
-  ```
+```bash
+DARKFLOW_BUNDLE=/path/to/darkflow-<version>-x86_64-linux.tar.gz dpkg-buildpackage -b -uc -us
+sudo apt install ../darkflow_<version>-1_amd64.deb
+```
 
-- **Run the Container**:
+### systemd service
 
-  ```bash
-  docker run --rm --network host -v /path/on/host:/app darkflow [ARGS]
-  ```
+`darkflow@<interface>.service` captures on one interface with only the
+capabilities it needs. It is installed but not enabled:
 
-  Run it with the `--privileged` flag if you want to capture traffic in real-time.
-- **Example**:
+```bash
+sudo install -D -m 0644 /usr/share/darkflow/config.toml.example /etc/darkflow/eth0.toml
+sudo install -D -m 0644 /usr/share/darkflow/environment.example /etc/darkflow/eth0.env  # optional
+sudo systemctl daemon-reload
+sudo systemctl enable --now darkflow@eth0.service
+```
 
-  ```bash
-  docker run --rm --network host -v ./pcap:/app darkflow \
-    -f basic \
-    -o print \
-    pcap /app/pcap.pcap
-  ```
+Set extra realtime flags, such as `--promiscuous`, with
+`DARKFLOW_REALTIME_ARGS` in the `.env` file. Relative export paths resolve
+under `/var/lib/darkflow/<interface>/`. For a `/usr/local` install, use
+`/usr/local/share/darkflow/...`.
 
-  ```bash
-  docker run --rm --privileged --network host -v ./output:/app darkflow \
-    -f cic \
-    -o csv \
-    --export-path /app/output.csv \
-    realtime enp5s0
-  ```
+### Container
 
-Notes:
+Docker Desktop is not supported, because its `--network host` attaches to a VM
+rather than the host.
 
-- The current CLI uses flags such as `-f basic` and `-o csv`; the older
-  positional examples are no longer correct.
-- Realtime capture in a container still depends on Linux host support for eBPF
-  and `tc`, so `--privileged --network host` remains the practical baseline for
-  local testing.
+```bash
+docker build -t darkflow .                     # Ubuntu 24.04 runtime
+docker build --target slim -t darkflow:slim .  # Debian bookworm-slim runtime
+docker build --build-context bundle=target/dist -t darkflow .  # from an existing bundle
 
-## Development Guide
+docker run --rm -v "$PWD:/app" darkflow -f basic -o print pcap /app/trace.pcap
+docker run --rm --privileged --network host -v "$PWD:/app" darkflow \
+  -f cic --export-path /app/live.parquet realtime enp5s0
+```
 
-Use `./setup.sh` script directly to setup deps and `./build.sh` to build `darkflow` binary is recommended!
+### Building a release bundle
+
+The canonical bundle comes from the Dockerfile's bookworm stage:
+
+```bash
+docker build --target bundle \
+  --build-arg DARKFLOW_COMMIT=$(git rev-parse HEAD) \
+  --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+  --output type=local,dest=target/dist .
+```
+
+`cargo xtask dist` builds the same layout on the current host into
+`target/dist/`. The result runs only on hosts with the same or newer glibc.
+`cargo xtask install [--prefix DIR]` installs it. `--target-cpu` (default
+`x86-64-v3`) sets the CPU the binary requires. `native` tunes for the build
+host, and a lower level such as `x86-64-v2` suits older CPUs. In the container
+build, pass `--build-arg DARKFLOW_TARGET_CPU=<cpu>`.
+
+## Development
 
 ### Prerequisites
 
-- **libpcap-dev**:
-
-  ```sh
-  sudo apt install libpcap-dev
-  ```
-
-- **Rust Installation**:
+- Rust via [rustup](https://rustup.rs). `rust-toolchain.toml` pins the
+  userspace toolchain. The eBPF crates use nightly with `rust-src`:
+  `(cd ebpf-ipv4 && rustup toolchain install)` and likewise for `ebpf-ipv6`.
+- `bpf-linker` 0.12.0. Use the upstream prebuilt binary, because building it
+  with `cargo install` needs a matching system LLVM:
 
   ```bash
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  curl -fL https://github.com/aya-rs/bpf-linker/releases/download/v0.12.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+    | tar --zstd -xf - -C "$HOME/.cargo/bin"
   ```
 
-- **Nightly Rust Toolchain**:
+  Other platforms: see the [upstream releases](https://github.com/aya-rs/bpf-linker/releases/tag/v0.12.0).
 
-  ```bash
-  rustup install stable
-  rustup toolchain install nightly --component rust-src
-  ```
-
-### bpf Linker Installation
-
-Use the upstream prebuilt binary. Building current `bpf-linker` releases with
-`cargo install` requires a matching system LLVM installation; Rust's
-`llvm-tools-preview` component alone is not sufficient.
-
-- **Ubuntu 20.04 LTS Specific**:
-
-  ```bash
-  sudo apt update
-  sudo apt install -y wget gnupg software-properties-common
-  wget https://apt.llvm.org/llvm.sh
-  chmod +x llvm.sh
-  sudo ./llvm.sh 21
-  sudo apt install llvm-21 llvm-21-dev clang-21 lld-21
-  export LLVM_HOME=/usr/lib/llvm-21
-  export PATH=$LLVM_HOME/bin:$PATH
-  export LD_LIBRARY_PATH=$LLVM_HOME/lib:$LD_LIBRARY_PATH
-  # /usr/lib/llvm-21/bin/llvm-config --version
-  llvm-config --version
-
-  sudo apt install linux-tools-5.8.0-63-generic
-  export PATH=/usr/lib/linux-tools/5.8.0-63-generic:$PATH
-
-  # cargo uninstall bpf-linker
-  cargo install bpf-linker \
-    --no-default-features \
-    --features llvm-21
-  ```
-
-- **For Linux x86_64**:
-
-  ```bash
-  cargo install bpf-linker
-  # or
-  cargo install cargo-binstall --locked
-  cargo binstall bpf-linker
-  # or
-  sudo apt install zstd # Debian/Ubuntu; use your distribution's package manager elsewhere
-  curl -fL --retry 3 https://github.com/aya-rs/bpf-linker/releases/download/v0.11.1/bpf-linker-x86_64-unknown-linux-musl.tar.zst -o /tmp/bpf-linker.tar.zst
-  mkdir -p "$HOME/.cargo/bin"
-  tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
-  rm /tmp/bpf-linker.tar.zst
-
-  bpf-linker --version
-  ```
-
-- **For MacOS/Linux (Other Architectures)**: choose the matching archive from
-  the [upstream releases](https://github.com/aya-rs/bpf-linker/releases/tag/v0.11.1),
-  or follow the [upstream installation guide](https://github.com/aya-rs/bpf-linker#installation).
-
-  ```bash
-  brew install llvm
-  cargo install --no-default-features bpf-linker
-  ```
-
-## Building the Project
-
-- **eBPF Programs**:
-
-  ```bash
-  cargo xtask ebpf-ipv4
-  cargo xtask ebpf-ipv6
-
-  # or
-  cargo xtask ebpf-ipv4 --release
-  cargo xtask ebpf-ipv6 --release
-  ```
-
-- **User Space Programs**:
-
-  ```bash
-  cargo build
-  # or
-  cargo build --release
-  ```
-
-## Running the Project in dev mode
+### Build, run, test
 
 ```bash
-cargo xtask run -- [OPTIONS] <COMMAND>
-
-RUST_LOG=info \
-DARKFLOW_PROFILE_RESOURCE_SUMMARY=1 \
-DARKFLOW_PROFILE_FLAMEGRAPH=./darkflow-profile.svg \
-cargo run --release --bin darkflow -- \
-  --header \
-  -f darkflow \
-  -o csv \
-  --export-path output.csv \
-  pcap test.pcapng
-```
-
-## Running tests
-
-```bash
-cargo test
-cargo test -- --fail-fast
-cargo test --no-run
-```
-
-## Usage Instructions
-
-### Command Help
-
-```bash
-darkflow help
-```
-
-```bash
-Usage: darkflow [OPTIONS] <COMMAND>
-
-Commands:
-  realtime  Real-time feature extraction
-  pcap      Feature extraction from a pcap file
-  help      Print this message or the help of the given subcommand(s)
-
-Options:
-  -c, --config-file <CONFIG_FILE>
-          Configuration file path
-
-  -f, --features <FEATURES>
-          The feature set to use (required if no config file is provided)
-
-          Possible values:
-          - basic:     A basic flow that stores the basic features of a flow
-          - cic:       Represents the CIC Flow, giving 90 features
-          - cidds:     Represents the CIDDS Flow, giving 10 features
-          - nfstream:  Represents a nfstream inspired flow, giving 71 features
-          - rustiflow: Represents the Rusti Flow, giving 203 features
-          - darkflow:  Represents the sequential traffic features
-          - custom:    Represents a flow that you can implement yourself
-
-      --active-timeout <ACTIVE_TIMEOUT>
-          The maximum time a flow is allowed to last in seconds (optional)
-
-          [default: 3600]
-
-      --idle-timeout <IDLE_TIMEOUT>
-          The maximum time with no packets for a flow in seconds (optional)
-
-          [default: 120]
-
-      --early-export <EARLY_EXPORT>
-          The print interval for open flows in seconds (optional)
-
-      --expiration-check-interval <EXPIRATION_CHECK_INTERVAL>
-          Interval (in seconds) for checking and expiring flows in the flowtable. This represents how often the flowtable should be scanned to remove inactive flows
-
-          [default: 60]
-
-      --threads <THREADS>
-          The numbers of threads to use for processing packets (optional) (default: realtime uses 12, capped at the number of logical CPUs; pcap uses 5; maximum number of logical CPUs)
-
-      -o, --output <OUTPUT>
-              Output method (required if no config file is provided)
-
-              Possible values:
-              - print: The output will be printed to the console
-              - csv:   The output will be written to a CSV file
-
-          --export-path <EXPORT_PATH>
-              File path for output (used if method is Csv)
-
-          --packet-graph
-              Enable the realtime packet graph for CSV exports
-              [default: false]
-
-          --header
-              Whether to export the feature header
-
-          --drop-contaminant-features
-              Whether to drop contaminant features
-
-      -h, --help
-              Print help (see a summary with '-h')
-
-      -V, --version
-              Print version
-```
-
-## Logging in both development or using the binary
-
-### Development
-
-```bash
-RUST_LOG=info cargo xtask run --
-```
-
-Run the focused Rust test suite with:
-
-```bash
+cargo build --release                            # includes standard TC on native Linux with prerequisites
+cargo xtask run -- --help                        # build and show CLI options
 cargo test -p darkflow
 ```
 
-If you also have the sibling `concap` repository and a reachable Kubernetes cluster,
-you can run a tiny ConCap-backed smoke check and then reprocess the downloaded pcap
-with your current local Darkflow checkout:
+Native Linux release builds embed both TC classifiers when `bpf-linker` is
+available. Install the pinned nightlies first. Compilation errors stop the build.
+Without the linker, Cargo warns and builds userspace. For external objects
+use `cargo xtask ebpf-ipv4 --release` and `cargo xtask ebpf-ipv6 --release`.
+Debug and cross builds also use external files. DarkFlow checks
+`<prefix>/lib/darkflow/` then the matching development target directory.
+Use `RUST_LOG=info` to see which objects load.
+
+`cargo xtask` enforces the committed lockfiles. Pass `--locked` to direct Cargo
+commands for the same guarantee. Set `RUST_LOG=info` or `RUST_LOG=debug` for
+logs.
+
+![DarkFlow Architecture Offline](docs/figures/offline.png)
+
+### Large offline captures
+
+Linux x86-64 and AArch64 builds can add `--features io-uring-prefetch`
+for regular captures of at least 256 MiB. Benchmark [cold and warm reads](docs/profiling/throughput.md#offline-files)
+on your storage. Failed hints fall back to ordinary reads.
+
+### Replay benchmark
+
+`replay-bench` measures the realtime userspace pipeline without root, traffic,
+or eBPF. It drains synthetic eBPF events through the same per-source
+batching, dispatch, shard flow tables, and exporter as `realtime`:
 
 ```bash
-./scripts/concap_smoke.sh ../concap nmap-tcp-syn-version.yaml
+cargo build --release
+./target/release/darkflow -f darkflow --export-path /dev/null replay-bench --packets 50000000 --flows 100000
+# Replay: packets=50000000 threads=12 wall_s=3.251 mpps=15.378 cpu_s=43.531 cpu_ns_per_packet=870.6 cpus_busy=13.39
 ```
 
-### Binary
+Rates cover the first event through writer close, including final export.
+Generation is excluded. DarkFlow checks processed counts before reporting.
+Use many more packets than flows. The generator alternates TCP and UDP keys
+across balanced sources. See `replay-bench --help` for traffic settings and
+the [replay results](docs/profiling/throughput.md#userspace-replay) for comparisons.
 
-```bash
-sudo RUST_LOG=info darkflow
-```
+### Profiling
 
-**Note:** For specific logging levels, adjust `RUST_LOG` to `error` for error messages, and `debug` for debug messages. If you don't want any additional logs, just remove `RUST_LOG=info`.
+`cargo build --profile profiling --features profiling` keeps symbols for `perf`
+and enables `DARKFLOW_PROFILE_FLAMEGRAPH=<file.svg>`. Other hooks are
+`DARKFLOW_PROFILE_RESOURCE_SUMMARY=1` and
+`DARKFLOW_PROFILE_EXPORT_BREAKDOWN=1`. The [profiling guide](docs/profiling/README.md)
+covers the workloads and scripts, and the
+[engineering notes](docs/engineering-notes.md) record design decisions and
+measurements.
+
+With the sibling `concap` repository and a Kubernetes cluster,
+`./scripts/concap_smoke.sh ../concap nmap-tcp-syn-version.yaml` runs a small
+end-to-end capture and reprocesses it with the local checkout.
+
+### Benchmarking
+
+| Tier | Environment | Use |
+| --- | --- | --- |
+| 1 · Local | CPU-limited replay and veth, or home NICs up to 1 Gb/s | [Development and profiling](docs/profiling/README.md), [local campaigns](docs/benchmark-history.md) |
+| 2 · Reference | Separate Linux sender and receiver on an isolated physical link | [Realtime throughput and packet accounting](docs/ethernet-gauntlet.md) |
+
+For reference results, check both negotiated link speeds and measure Gb/s
+and Mpps with capture off and live. Report RX misses, ring drops where
+applicable and finalized versus sent packets. Label bursts and batched sends.
+
+Use `--verbs-session-packets` with `mixed-sessions` to vary TCP turnover
+on Tier 2. The default remains 1024 packets per connection. Use
+`--verbs-windows` to vary the advertised TCP window independently or
+`--verbs-tcp-options timestamp` to change the TCP header lengths.
+With direct receive, add `--csv-visibility-ms 5` to measure when
+completed rows become visible to a local reader.
+
+Use [`scripts/ethernet/ladder.py`](docs/ethernet-gauntlet.md#reproducing-the-200-gbs-ladder)
+to print the 200 Gb/s reference and validation commands.
+
+The [Tier 2 guide](docs/ethernet-gauntlet.md) covers paced pktgen,
+[long one-way trials with `--refresh-prime-at`](docs/ethernet-gauntlet.md#defaults-and-workload),
+[direct receive](docs/ethernet-gauntlet.md#optional-direct-receiver),
+[tagged sessions](docs/ethernet-gauntlet.md#tcp-connection-turnover) and
+[Parquet verification](docs/ethernet-gauntlet.md#parquet-readback).
+See the [matched trials](docs/engineering-notes.md) for results by workload.

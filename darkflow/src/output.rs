@@ -1,91 +1,341 @@
-use crate::{args::ExportMethodType, export_profile, flows::flow::Flow};
-use log::{debug, error};
+mod connection_order;
+mod parquet;
+
+use crate::{
+    args::{ExportMethodType, OutputConfig},
+    export_profile,
+    flows::{
+        flow::Flow,
+        row::{CsvRow, Record},
+    },
+};
+use anyhow::{ensure, Context, Result};
+use connection_order::Message;
+use log::error;
 use std::{
     fs::File,
     io::{BufWriter, Write},
     time::Instant,
 };
+use tokio::{sync::mpsc, task::JoinHandle};
 
-pub struct OutputWriter<T> {
-    write_header: bool,
-    skip_contaminant_features: bool,
-    writer: BufWriter<Box<dyn Write + Send>>,
-    row_buffer: String,
-    _phantom_data: std::marker::PhantomData<T>,
+/// Flows a shard may queue for its encoder before the shard waits.
+const SHARD_FLOW_QUEUE_CAPACITY: usize = 256;
+/// Flows an encoder takes from its queue per wakeup.
+const ENCODER_FLOW_BATCH: usize = 64;
+/// Encoded bytes an encoder accumulates before handing a chunk to the writer.
+const ENCODED_CHUNK_BYTES: usize = 64 * 1024;
+/// Encoded chunks that may wait for the writer.
+const ENCODED_CHUNK_QUEUE_CAPACITY: usize = 64;
+
+pub enum FlowExporter<T> {
+    Shared(mpsc::Sender<Message<T>>),
+    Parquet(parquet::Exporter<T>),
+    Csv {
+        clean: bool,
+        chunks: mpsc::Sender<String>,
+        queue_capacity: usize,
+    },
 }
 
-impl<T> OutputWriter<T>
-where
-    T: Flow,
-{
-    pub fn new(
-        export_type: ExportMethodType,
-        write_header: bool,
-        skip_contaminant_features: bool,
-        file_path: Option<String>,
-    ) -> Self {
-        let writer: BufWriter<Box<dyn Write + Send>> = match export_type {
-            ExportMethodType::Csv => {
-                let path = file_path
-                    .clone()
-                    .expect("File path required for CSV output");
-                let file = File::create(&path).expect("Failed to create file");
-                BufWriter::new(Box::new(file))
+/// One flow table's output. By default Parquet projects fields on the table
+/// worker. A bounded queue can move this work off a busy capture thread.
+pub enum ShardOutput<T> {
+    Shared {
+        messages: mpsc::Sender<Message<T>>,
+        offline_shard: Option<usize>,
+    },
+    Channel(mpsc::Sender<T>),
+    Parquet(parquet::Shard<T>),
+    QueuedParquet(parquet::Queued<T>),
+}
+
+impl<T> From<mpsc::Sender<T>> for ShardOutput<T> {
+    fn from(sender: mpsc::Sender<T>) -> Self {
+        Self::Channel(sender)
+    }
+}
+
+impl<T: Flow> ShardOutput<T> {
+    pub async fn export(&mut self, flow: T) {
+        match self {
+            Self::Channel(sender) => {
+                if sender.send(flow).await.is_err() {
+                    error!("Failed to send flow: export channel is closed");
+                }
             }
-            ExportMethodType::Print => BufWriter::new(Box::new(std::io::stdout())),
+            Self::Parquet(shard) => shard.export(&flow).await,
+            Self::QueuedParquet(queue) => queue.export(flow).await,
+            Self::Shared { messages, .. } => {
+                if messages.send(Message::Flow(flow)).await.is_err() {
+                    error!("Failed to send flow: export channel is closed");
+                }
+            }
+        }
+    }
+
+    pub async fn publish_watermark(&self, timestamp_us: i64) {
+        if let Self::Shared {
+            messages,
+            offline_shard: Some(shard),
+        } = self
+        {
+            let _ = messages
+                .send(Message::Watermark {
+                    shard: *shard,
+                    timestamp_us,
+                })
+                .await;
+        }
+    }
+
+    pub async fn flush(&mut self) {
+        match self {
+            Self::Parquet(shard) => shard.flush().await,
+            Self::QueuedParquet(queue) => queue.flush().await,
+            Self::Shared { .. } | Self::Channel(_) => {}
+        }
+    }
+}
+
+/// Destination for the flows that each shard's flow table exports.
+pub trait FlowSink<T>: Send + 'static {
+    /// Creates the output used by one shard for its lifetime.
+    fn shard_output(&self) -> ShardOutput<T>;
+
+    fn pcap_shard_output(&self, _shard: usize) -> ShardOutput<T> {
+        self.shard_output()
+    }
+}
+
+/// All shards share the channel; used by tests that inspect exported flows.
+impl<T: Flow> FlowSink<T> for mpsc::Sender<T> {
+    fn shard_output(&self) -> ShardOutput<T> {
+        self.clone().into()
+    }
+}
+
+impl<T: Flow> FlowSink<T> for FlowExporter<T> {
+    fn shard_output(&self) -> ShardOutput<T> {
+        let (clean, chunk_sender, capacity) = match self {
+            Self::Shared(messages) => {
+                return ShardOutput::Shared {
+                    messages: messages.clone(),
+                    offline_shard: None,
+                }
+            }
+            Self::Parquet(exporter) => return exporter.output(),
+            Self::Csv {
+                clean,
+                chunks,
+                queue_capacity,
+            } => (*clean, chunks.clone(), *queue_capacity),
         };
+        let (flow_sender, mut flow_receiver) = mpsc::channel::<T>(capacity);
 
-        OutputWriter {
-            write_header,
-            skip_contaminant_features,
-            writer,
-            row_buffer: String::with_capacity(4096),
-            _phantom_data: std::marker::PhantomData,
-        }
-    }
+        tokio::spawn(async move {
+            let mut flows = Vec::with_capacity(ENCODER_FLOW_BATCH);
+            let mut chunk = String::with_capacity(ENCODED_CHUNK_BYTES);
 
-    pub fn init(&mut self) {
-        debug!("Initializing output writer");
-        if self.write_header {
-            if let Err(e) = self.write_header() {
-                error!("Error writing header: {}", e);
+            while flow_receiver
+                .recv_many(&mut flows, ENCODER_FLOW_BATCH)
+                .await
+                > 0
+            {
+                for flow in flows.drain(..) {
+                    let dump_start = Instant::now();
+                    let start = chunk.len();
+                    project(&flow, clean, &mut CsvRow::new(&mut chunk));
+                    export_profile::record_dump(dump_start.elapsed(), chunk.len() - start);
+                    chunk.push('\n');
+                }
+
+                // Hand over full chunks, and partial ones when idle, so rows of a
+                // quiet shard are not held back.
+                if chunk.len() >= ENCODED_CHUNK_BYTES || flow_receiver.is_empty() {
+                    let full_chunk =
+                        std::mem::replace(&mut chunk, String::with_capacity(ENCODED_CHUNK_BYTES));
+                    if chunk_sender.send(full_chunk).await.is_err() {
+                        error!("Failed to send encoded flows: output writer is closed");
+                        return;
+                    }
+                }
             }
-        }
-        debug!("Output writer initialized");
+
+            if !chunk.is_empty() && chunk_sender.send(chunk).await.is_err() {
+                error!("Failed to send encoded flows: output writer is closed");
+            }
+        });
+
+        flow_sender.into()
     }
 
-    pub fn write_flow(&mut self, flow: T) -> std::io::Result<()> {
-        let dump_start = Instant::now();
-        self.row_buffer.clear();
-        if self.skip_contaminant_features {
-            flow.append_to_csv_row_without_contamination(&mut self.row_buffer);
-        } else {
-            flow.append_to_csv_row(&mut self.row_buffer);
+    fn pcap_shard_output(&self, shard: usize) -> ShardOutput<T> {
+        match self {
+            Self::Shared(messages) => ShardOutput::Shared {
+                messages: messages.clone(),
+                offline_shard: Some(shard),
+            },
+            _ => self.shard_output(),
         }
-        export_profile::record_dump(dump_start.elapsed(), self.row_buffer.len());
+    }
+}
 
-        let write_start = Instant::now();
-        self.writer.write_all(self.row_buffer.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        export_profile::record_write(write_start.elapsed());
+fn project<T: Flow>(flow: &T, clean: bool, row: &mut impl Record) {
+    if clean {
+        flow.write_clean_fields(row);
+    } else {
+        flow.write_fields(row);
+    }
+}
+
+pub fn spawn_output_writer<T: Flow>(
+    output: OutputConfig,
+    offline_shards: Option<u8>,
+) -> Result<(FlowExporter<T>, JoinHandle<Result<()>>)> {
+    let (exporter, writer) = spawn_writer::<T>(output)?;
+    if !T::USES_CONNECTION_HISTORY {
+        return Ok((exporter, writer));
+    }
+
+    // A single ordered input stream gives the window and all output formats
+    // the same connection order, even when several flow tables are active.
+    let (sender, receiver) = mpsc::channel(SHARD_FLOW_QUEUE_CAPACITY);
+    let task = tokio::spawn(async move {
+        let mut output = exporter.shard_output();
+        drop(exporter);
+        let result = connection_order::export(receiver, &mut output, offline_shards).await;
+        output.flush().await;
+        drop(output);
+        writer.await??;
+        result
+    });
+    Ok((FlowExporter::Shared(sender), task))
+}
+
+fn queue_capacity(key: &str) -> Result<Option<usize>> {
+    let value = match std::env::var(key) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let capacity = value
+        .parse::<usize>()
+        .with_context(|| format!("invalid {key}"))?;
+    ensure!(
+        (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity),
+        "{key} outside channel limits"
+    );
+    Ok(Some(capacity))
+}
+
+fn text_queue_capacity() -> Result<usize> {
+    Ok(queue_capacity("DARKFLOW_TEXT_QUEUE_CAPACITY")?.unwrap_or(SHARD_FLOW_QUEUE_CAPACITY))
+}
+
+fn spawn_writer<T: Flow>(
+    output: OutputConfig,
+) -> Result<(FlowExporter<T>, JoinHandle<Result<()>>)> {
+    let clean = output.drop_contaminant_features;
+    let headers = if clean {
+        T::get_features_without_contamination()
+    } else {
+        T::get_features()
+    };
+    let open = |default_path: &str| match output.export_path.as_deref() {
+        Some(path) => File::create(path).with_context(|| format!("creating output file {path}")),
+        None => File::create_new(default_path).with_context(|| {
+            format!("creating {default_path} (set --export-path to choose a destination)")
+        }),
+    };
+    let (destination, queue_capacity): (Box<dyn Write + Send>, _) = match output.output {
+        ExportMethodType::Parquet => {
+            let capacity = queue_capacity("DARKFLOW_PARQUET_QUEUE_CAPACITY")?;
+            if let Some(capacity) = capacity {
+                log::info!("Parquet projection queue capacity={capacity} per shard");
+            }
+            let file = open("output.parquet")?;
+            return parquet::spawn::<T>(file, &headers, clean, capacity);
+        }
+        ExportMethodType::Csv => {
+            // Validate before creating or truncating the destination file.
+            let capacity = text_queue_capacity()?;
+            (Box::new(open("output.csv")?), capacity)
+        }
+        ExportMethodType::Print => (Box::new(std::io::stdout()), text_queue_capacity()?),
+    };
+    let mut writer = BufWriter::new(destination);
+    if output.header {
+        writeln!(writer, "{headers}")?;
+    }
+    let (chunks, mut receiver) = mpsc::channel::<String>(ENCODED_CHUNK_QUEUE_CAPACITY);
+    let task = tokio::task::spawn_blocking(move || {
+        while let Some(rows) = receiver.blocking_recv() {
+            // A GPU failure may have cancelled a projection inside this
+            // chunk. Drain the queue without publishing any further rows.
+            #[cfg(feature = "gpu-fold")]
+            if crate::gpu::failed() {
+                continue;
+            }
+            let start = Instant::now();
+            writer.write_all(rows.as_bytes())?;
+            // Encoders hand off even their smallest chunks when idle. A
+            // partial write can otherwise sit here until the next session
+            // closes or the capture stops. Keep batching under load.
+            if !writer.buffer().is_empty() && receiver.is_empty() {
+                writer.flush()?;
+            }
+            export_profile::record_write(start.elapsed());
+        }
+        writer.flush()?;
         Ok(())
-    }
+    });
+    Ok((
+        FlowExporter::Csv {
+            clean,
+            chunks,
+            queue_capacity,
+        },
+        task,
+    ))
+}
 
-    /// Flushes the writer and closes the output file
-    /// Explicitly called in the main function to ensure all data is written
-    pub fn flush_and_close(&mut self) -> std::io::Result<()> {
-        self.writer.flush() // Ensure all data is written
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flows::basic_flow::BasicFlow;
+    use std::time::Duration;
 
-    // Private method for writing the header
-    fn write_header(&mut self) -> std::io::Result<()> {
-        debug!("Writing header to output");
-        let header = if self.skip_contaminant_features {
-            T::get_features_without_contamination()
-        } else {
-            T::get_features()
+    #[tokio::test]
+    async fn quiet_csv_writer_publishes_partial_chunks_before_shutdown() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let config = OutputConfig {
+            output: ExportMethodType::Csv,
+            export_path: Some(file.path().to_str().unwrap().to_owned()),
+            ..OutputConfig::default()
         };
-        self.writer.write_all(header.as_bytes())?;
-        self.writer.write_all(b"\n")
+        let (exporter, task) = spawn_writer::<BasicFlow>(config).unwrap();
+        let FlowExporter::Csv { chunks, .. } = exporter else {
+            panic!("expected CSV writer");
+        };
+
+        // Keep the channel open across both idle periods. Neither chunk
+        // fills the writer buffer and there is no subsequent traffic.
+        let mut expected = String::new();
+        for row in ["first,row\n", "second,row\n"] {
+            chunks.send(row.to_owned()).await.unwrap();
+            expected.push_str(row);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while file.as_file().metadata().unwrap().len() < expected.len() as u64 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("queued CSV rows stayed buffered while idle");
+            assert_eq!(std::fs::read_to_string(file.path()).unwrap(), expected);
+        }
+        drop(chunks);
+        task.await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), expected);
     }
 }

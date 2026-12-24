@@ -83,8 +83,8 @@ def main():
     parser.add_argument(
         "--feature-type",
         required=True,
-        choices=["cic", "cidds", "darkflow", "lexnetflow", "nfstream", "rustiflow"],
-        help="Feature type (cic, cidds, darkflow, lexnetflow, nfstream, rustiflow (NTLFlow))"
+        choices=["cic", "cidds", "darkflow", "lexnetflow", "nfstream", "darkflow"],
+        help="Feature type (cic, cidds, darkflow, lexnetflow, nfstream, darkflow (NTLFlow))"
     )
     parser.add_argument(
         "--merge",

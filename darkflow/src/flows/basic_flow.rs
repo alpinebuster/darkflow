@@ -1,17 +1,19 @@
+use crate::{flow_key::FlowKey, flows::row::Record};
 use std::net::IpAddr;
-use std::{fmt::Display, fmt::Write as _};
 
 use chrono::{DateTime, Utc};
-use pnet::packet::ip::IpNextHeaderProtocols;
+use common::ip_protocol;
 
 use crate::{
     flows::util::{
         classify_ip_scope, classify_path_locality, iana_port_mapping, IpScope, PathLocality,
     },
-    packet_features::PacketFeatures,
+    packet_features::{PacketFeatures, ACK_FLAG, FIN_FLAG, RST_FLAG, SYN_FLAG},
 };
 
 use super::{flow::Flow, util::FlowExpireCause};
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
 
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum FlowState {
@@ -45,11 +47,94 @@ impl TcpCloseStyle {
     }
 }
 
+// Zero is a valid TCP sequence number. Keep the eight presence bits
+// together so every stored serial has the full 32-bit packet range.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Observation {
+    HighestForward,
+    HighestBackward,
+    HandshakeAck,
+    ExpectedHandshake,
+    ExpectedForward,
+    ExpectedBackward,
+    FinForward,
+    FinBackward,
+}
+
+use Observation::{
+    ExpectedBackward, ExpectedForward, ExpectedHandshake, FinBackward, FinForward, HandshakeAck,
+    HighestBackward, HighestForward,
+};
+
+#[derive(Clone, Default)]
+struct TcpSerials {
+    value: [u32; Observation::FinBackward as usize + 1],
+    present: u8,
+}
+
+// Fail at compile time if another observation outgrows the mask.
+const _: () = assert!((Observation::FinBackward as u32) < u8::BITS);
+
+impl TcpSerials {
+    fn get(&self, which: Observation) -> Option<u32> {
+        (self.present & (1 << which as u8) != 0).then_some(self.value[which as usize])
+    }
+
+    fn set(&mut self, which: Observation, value: u32) {
+        self.value[which as usize] = value;
+        self.present |= 1 << which as u8;
+    }
+
+    fn keep_first(&mut self, which: Observation, value: u32) {
+        if self.get(which).is_none() {
+            self.set(which, value);
+        }
+    }
+}
+
 /// A basic flow that stores the basic features of a flow.
+/// A table hit usually needs the timestamps, expiry state and ACK tracking.
+/// Keep identifiers and teardown-only state after the common path.
+#[repr(C)]
 #[derive(Clone)]
 pub struct BasicFlow {
-    /// The unique identifier of the flow.
-    pub flow_key: String,
+    /// The first timestamp of the flow.
+    pub first_timestamp_us: i64,
+    /// The last timestamp of the flow.
+    pub last_timestamp_us: i64,
+    /// The protocol of the flow.
+    pub protocol: u8,
+    /// The reason this flow expired.
+    pub flow_expire_cause: FlowExpireCause,
+    pub(crate) state_fwd: FlowState,
+    pub(crate) state_bwd: FlowState,
+    saw_syn_fwd: bool,
+    pub tcp_handshake_completed: bool,
+    pub tcp_reset_before_handshake: bool,
+    pub tcp_reset_after_handshake: bool,
+    pub tcp_close_style: TcpCloseStyle,
+    saw_fin_fwd: bool,
+    saw_fin_bwd: bool,
+    acks: TcpSerials,
+
+    // The table already stores the canonical endpoints. The copy in
+    // original orientation is needed only for export and expansion.
+    // Dense flows already keep the whole BasicFlow out of line.
+    #[cfg(all(feature = "deferred-biflow", not(feature = "dense-biflow")))]
+    identity: Box<FlowIdentity>,
+    #[cfg(any(not(feature = "deferred-biflow"), feature = "dense-biflow"))]
+    identity: FlowIdentity,
+}
+
+/// Original endpoints and optional caller label. Preserve field access on
+/// BasicFlow whether these are inline or stored separately from TCP state.
+#[repr(C)]
+#[derive(Clone)]
+pub struct FlowIdentity {
+    /// Table entries already store the endpoints. Only caller-supplied
+    /// labels need a separate string.
+    flow_id: Option<Box<str>>,
     /// The destination IP address of the flow.
     pub ip_destination: IpAddr,
     /// The source IP address of the flow.
@@ -58,35 +143,42 @@ pub struct BasicFlow {
     pub port_destination: u16,
     /// The source port of the flow.
     pub port_source: u16,
-    /// The protocol of the flow.
-    pub protocol: u8,
-    /// The first timestamp of the flow.
-    pub first_timestamp_us: i64, // Microseconds since epoch
-    /// The last timestamp of the flow.
-    pub last_timestamp_us: i64,
-    /// The reason this flow expired
-    pub flow_expire_cause: FlowExpireCause,
+}
 
-    // Tracking TCP Flow Termination
-    pub(crate) state_fwd: FlowState,
-    pub(crate) state_bwd: FlowState,
-    expected_ack_seq_fwd: Option<u32>,
-    expected_ack_seq_bwd: Option<u32>,
-    saw_syn_fwd: bool,
-    saw_syn_ack_bwd: bool,
-    expected_handshake_ack_seq_fwd: Option<u32>,
-    pub tcp_handshake_completed: bool,
-    pub tcp_reset_before_handshake: bool,
-    pub tcp_reset_after_handshake: bool,
-    pub tcp_close_style: TcpCloseStyle,
-    saw_fin_fwd: bool,
-    saw_fin_bwd: bool,
-    tcp_simultaneous_close: bool,
+impl std::ops::Deref for BasicFlow {
+    type Target = FlowIdentity;
+    fn deref(&self) -> &FlowIdentity {
+        &self.identity
+    }
+}
+
+impl std::ops::DerefMut for BasicFlow {
+    fn deref_mut(&mut self) -> &mut FlowIdentity {
+        &mut self.identity
+    }
 }
 
 impl BasicFlow {
+    pub fn flow_key(&self) -> FlowKey {
+        FlowKey::new(
+            self.ip_source,
+            self.port_source,
+            self.ip_destination,
+            self.port_destination,
+            self.protocol,
+        )
+    }
+
+    pub(super) fn write_flow_id(&self, output: &mut impl Record) {
+        if let Some(id) = self.flow_id.as_deref() {
+            output.field(id);
+        } else {
+            output.field(&self.flow_key());
+        }
+    }
+
     fn is_tcp(&self) -> bool {
-        self.protocol == IpNextHeaderProtocols::Tcp.0
+        self.protocol == ip_protocol::TCP
     }
 
     fn observe_tcp_handshake(&mut self, packet: &PacketFeatures, forward: bool) {
@@ -94,28 +186,21 @@ impl BasicFlow {
             return;
         }
 
-        if forward && packet.syn_flag > 0 && packet.ack_flag == 0 {
+        if forward && packet.has_flag(SYN_FLAG) && !packet.has_flag(ACK_FLAG) {
             self.saw_syn_fwd = true;
-            self.saw_syn_ack_bwd = false;
-            self.expected_handshake_ack_seq_fwd = None;
-            return;
         }
-
-        if !forward && self.saw_syn_fwd && packet.syn_flag > 0 && packet.ack_flag > 0 {
-            self.saw_syn_ack_bwd = true;
-            self.expected_handshake_ack_seq_fwd = Some(packet.sequence_number + 1);
-            return;
+        if !forward && packet.has_flag(SYN_FLAG) && packet.has_flag(ACK_FLAG) {
+            self.acks
+                .set(ExpectedHandshake, packet.sequence_number.wrapping_add(1));
         }
-
-        if forward
-            && self.saw_syn_fwd
-            && self.saw_syn_ack_bwd
-            && packet.ack_flag > 0
-            && packet.syn_flag == 0
-            && Some(packet.sequence_number_ack) == self.expected_handshake_ack_seq_fwd
-        {
-            self.tcp_handshake_completed = true;
+        if forward && packet.has_flag(ACK_FLAG) && !packet.has_flag(SYN_FLAG) {
+            self.acks.set(HandshakeAck, packet.sequence_number_ack);
         }
+        self.tcp_handshake_completed = self.saw_syn_fwd
+            && acknowledges(
+                self.acks.get(HandshakeAck),
+                self.acks.get(ExpectedHandshake),
+            );
     }
 
     fn update_tcp_close_style(&mut self, cause: FlowExpireCause) {
@@ -125,7 +210,11 @@ impl BasicFlow {
             TcpCloseStyle::Reset
         } else if self.saw_fin_fwd && self.saw_fin_bwd {
             if self.state_fwd == FlowState::FinAcked && self.state_bwd == FlowState::FinAcked {
-                if self.tcp_simultaneous_close {
+                if self.acks.get(FinForward).is_some()
+                    && self.acks.get(FinBackward).is_some()
+                    && !acknowledges(self.acks.get(FinForward), self.acks.get(ExpectedForward))
+                    && !acknowledges(self.acks.get(FinBackward), self.acks.get(ExpectedBackward))
+                {
                     TcpCloseStyle::SimultaneousFin
                 } else {
                     TcpCloseStyle::FourWayFin
@@ -153,40 +242,61 @@ impl BasicFlow {
     ///
     /// A boolean indicating if the flow is finished.
     pub fn is_tcp_finished(&mut self, packet: &PacketFeatures, forward: bool) -> bool {
-        // Update state when receiving FIN flag
-        if packet.fin_flag > 0 {
-            if forward {
-                if self.state_bwd == FlowState::FinSent {
-                    self.tcp_simultaneous_close = true;
-                }
-                self.saw_fin_fwd = true;
-                self.state_fwd = FlowState::FinSent;
-                self.expected_ack_seq_bwd =
-                    Some(packet.sequence_number + packet.data_length as u32 + 1);
+        if !self.is_tcp() {
+            return false;
+        }
+        if packet.has_flag(ACK_FLAG) {
+            let highest = if forward {
+                HighestForward
             } else {
-                if self.state_fwd == FlowState::FinSent {
-                    self.tcp_simultaneous_close = true;
-                }
-                self.saw_fin_bwd = true;
-                self.state_bwd = FlowState::FinSent;
-                self.expected_ack_seq_fwd =
-                    Some(packet.sequence_number + packet.data_length as u32 + 1);
+                HighestBackward
+            };
+            let previous = self.acks.get(highest);
+            if previous.is_none() || acknowledges(Some(packet.sequence_number_ack), previous) {
+                self.acks.set(highest, packet.sequence_number_ack);
             }
         }
-
-        if self.state_bwd == FlowState::FinSent
-            && forward
-            && Some(packet.sequence_number_ack) == self.expected_ack_seq_fwd
-        {
-            self.state_bwd = FlowState::FinAcked;
-        } else if self.state_fwd == FlowState::FinSent
-            && !forward
-            && Some(packet.sequence_number_ack) == self.expected_ack_seq_bwd
-        {
-            self.state_fwd = FlowState::FinAcked;
+        if packet.has_flag(FIN_FLAG) {
+            let expected = packet
+                .sequence_number
+                .wrapping_add(u32::from(packet.data_length))
+                .wrapping_add(1);
+            if forward {
+                self.saw_fin_fwd = true;
+                self.acks.keep_first(ExpectedBackward, expected);
+                if packet.has_flag(ACK_FLAG) {
+                    self.acks.keep_first(FinForward, packet.sequence_number_ack);
+                }
+            } else {
+                self.saw_fin_bwd = true;
+                self.acks.keep_first(ExpectedForward, expected);
+                if packet.has_flag(ACK_FLAG) {
+                    self.acks
+                        .keep_first(FinBackward, packet.sequence_number_ack);
+                }
+            }
         }
-
-        // Return true if both sides are finished and acknowledged the termination
+        // Re-evaluate both directions: the ACK may have arrived before its FIN.
+        if self.saw_fin_fwd {
+            self.state_fwd = if acknowledges(
+                self.acks.get(HighestBackward),
+                self.acks.get(ExpectedBackward),
+            ) {
+                FlowState::FinAcked
+            } else {
+                FlowState::FinSent
+            };
+        }
+        if self.saw_fin_bwd {
+            self.state_bwd = if acknowledges(
+                self.acks.get(HighestForward),
+                self.acks.get(ExpectedForward),
+            ) {
+                FlowState::FinAcked
+            } else {
+                FlowState::FinSent
+            };
+        }
         self.state_fwd == FlowState::FinAcked && self.state_bwd == FlowState::FinAcked
     }
 
@@ -240,16 +350,15 @@ impl BasicFlow {
     }
 }
 
-fn push_csv_display(output: &mut String, value: impl Display) {
-    if !output.is_empty() {
-        output.push(',');
-    }
-    let _ = write!(output, "{value}");
+// TCP serial comparisons are defined within half the 32-bit sequence space.
+fn acknowledges(ack: Option<u32>, expected: Option<u32>) -> bool {
+    ack.zip(expected)
+        .is_some_and(|(ack, expected)| (ack.wrapping_sub(expected) as i32) >= 0)
 }
 
 impl Flow for BasicFlow {
     fn new(
-        flow_id: String,
+        flow_id: impl Into<Option<String>>,
         ip_source: IpAddr,
         port_source: u16,
         ip_destination: IpAddr,
@@ -257,35 +366,37 @@ impl Flow for BasicFlow {
         protocol: u8,
         first_timestamp_us: i64,
     ) -> Self {
-        BasicFlow {
-            flow_key: flow_id,
+        let identity = FlowIdentity {
+            flow_id: flow_id.into().map(String::into_boxed_str),
             ip_destination,
             ip_source,
             port_destination,
             port_source,
+        };
+        #[cfg(all(feature = "deferred-biflow", not(feature = "dense-biflow")))]
+        let identity = Box::new(identity);
+        BasicFlow {
+            identity,
             protocol,
             first_timestamp_us,
             last_timestamp_us: first_timestamp_us,
             flow_expire_cause: FlowExpireCause::None,
             state_fwd: FlowState::Established,
             state_bwd: FlowState::Established,
-            expected_ack_seq_fwd: None,
-            expected_ack_seq_bwd: None,
             saw_syn_fwd: false,
-            saw_syn_ack_bwd: false,
-            expected_handshake_ack_seq_fwd: None,
             tcp_handshake_completed: false,
             tcp_reset_before_handshake: false,
             tcp_reset_after_handshake: false,
             tcp_close_style: TcpCloseStyle::None,
             saw_fin_fwd: false,
             saw_fin_bwd: false,
-            tcp_simultaneous_close: false,
+            acks: TcpSerials::default(),
         }
     }
 
     fn update_flow(&mut self, packet: &PacketFeatures, fwd: bool) -> bool {
-        self.last_timestamp_us = packet.timestamp_us;
+        self.first_timestamp_us = self.first_timestamp_us.min(packet.timestamp_us);
+        self.last_timestamp_us = self.last_timestamp_us.max(packet.timestamp_us);
         self.observe_tcp_handshake(packet, fwd);
 
         if self.is_tcp_finished(packet, fwd) {
@@ -294,7 +405,7 @@ impl Flow for BasicFlow {
             return true;
         }
 
-        if self.is_tcp() && packet.rst_flag > 0 {
+        if self.is_tcp() && packet.has_flag(RST_FLAG) {
             if self.tcp_handshake_completed {
                 self.tcp_reset_after_handshake = true;
             } else {
@@ -313,17 +424,17 @@ impl Flow for BasicFlow {
         self.update_tcp_close_style(cause);
     }
 
-    fn append_to_csv_row(&self, output: &mut String) {
-        push_csv_display(output, &self.flow_key);
-        push_csv_display(output, self.ip_source);
-        push_csv_display(output, self.port_source);
-        push_csv_display(output, self.ip_destination);
-        push_csv_display(output, self.port_destination);
-        push_csv_display(output, self.protocol);
-        push_csv_display(output, self.get_first_timestamp());
-        push_csv_display(output, self.get_last_timestamp());
-        push_csv_display(output, self.get_flow_duration_usec());
-        push_csv_display(output, self.flow_expire_cause.as_str());
+    fn write_fields(&self, output: &mut impl Record) {
+        self.write_flow_id(output);
+        output.field(self.ip_source);
+        output.field(self.port_source);
+        output.field(self.ip_destination);
+        output.field(self.port_destination);
+        output.field(self.protocol);
+        output.field(self.get_first_timestamp());
+        output.field(self.get_last_timestamp());
+        output.field(self.get_flow_duration_usec());
+        output.field(self.flow_expire_cause.as_str());
     }
 
     fn get_features() -> String {
@@ -332,12 +443,12 @@ impl Flow for BasicFlow {
             .to_string()
     }
 
-    fn append_to_csv_row_without_contamination(&self, output: &mut String) {
-        push_csv_display(output, iana_port_mapping(self.port_source));
-        push_csv_display(output, iana_port_mapping(self.port_destination));
-        push_csv_display(output, self.protocol);
-        push_csv_display(output, self.get_flow_duration_usec());
-        push_csv_display(output, self.flow_expire_cause.as_str());
+    fn write_clean_fields(&self, output: &mut impl Record) {
+        output.field(iana_port_mapping(self.port_source));
+        output.field(iana_port_mapping(self.port_destination));
+        output.field(self.protocol);
+        output.field(self.get_flow_duration_usec());
+        output.field(self.flow_expire_cause.as_str());
     }
 
     fn get_features_without_contamination() -> String {
@@ -354,18 +465,125 @@ impl Flow for BasicFlow {
         active_timeout: u64,
         idle_timeout: u64,
     ) -> (bool, FlowExpireCause) {
+        self.expiry()
+            .is_expired(timestamp_us, active_timeout, idle_timeout)
+    }
+
+    #[cfg(feature = "experiment-deadline-index")]
+    fn expiration_deadline_us(&self, active_timeout: u64, idle_timeout: u64) -> Option<i64> {
+        self.expiry()
+            .expiration_deadline_us(active_timeout, idle_timeout)
+    }
+}
+
+// Both the compact timestamps and the general layout share these exact rules.
+pub(in crate::flows) struct Expiry {
+    pub(in crate::flows) first_timestamp_us: i64,
+    pub(in crate::flows) last_timestamp_us: i64,
+    pub(in crate::flows) flow_expire_cause: FlowExpireCause,
+}
+
+impl BasicFlow {
+    pub(in crate::flows) fn expiry(&self) -> Expiry {
+        Expiry {
+            first_timestamp_us: self.first_timestamp_us,
+            last_timestamp_us: self.last_timestamp_us,
+            flow_expire_cause: self.flow_expire_cause,
+        }
+    }
+}
+
+impl Expiry {
+    pub(in crate::flows) fn is_expired(
+        &self,
+        timestamp_us: i64,
+        active_timeout: u64,
+        idle_timeout: u64,
+    ) -> (bool, FlowExpireCause) {
         if self.flow_expire_cause != FlowExpireCause::None {
             return (true, self.flow_expire_cause);
         }
 
-        if ((timestamp_us - self.first_timestamp_us) / 1_000_000) as u64 > active_timeout {
+        if (timestamp_us.saturating_sub(self.first_timestamp_us).max(0) / MICROS_PER_SECOND) as u64
+            > active_timeout
+        {
             return (true, FlowExpireCause::ActiveTimeout);
         }
 
-        if ((timestamp_us - self.last_timestamp_us) / 1_000_000) as u64 > idle_timeout {
+        if (timestamp_us.saturating_sub(self.last_timestamp_us).max(0) / MICROS_PER_SECOND) as u64
+            > idle_timeout
+        {
             return (true, FlowExpireCause::IdleTimeout);
         }
 
         (false, FlowExpireCause::None)
+    }
+
+    #[cfg(feature = "experiment-deadline-index")]
+    pub(in crate::flows) fn expiration_deadline_us(
+        &self,
+        active_timeout: u64,
+        idle_timeout: u64,
+    ) -> Option<i64> {
+        // `is_expired` uses whole seconds and a strict comparison. A delay
+        // larger than i64::MAX is unreachable even with saturating elapsed time.
+        fn deadline(timestamp_us: i64, timeout: u64) -> Option<i64> {
+            let delay_us = i64::try_from(timeout)
+                .ok()?
+                .checked_add(1)?
+                .checked_mul(MICROS_PER_SECOND)?;
+            timestamp_us.checked_add(delay_us)
+        }
+
+        match (
+            deadline(self.first_timestamp_us, active_timeout),
+            deadline(self.last_timestamp_us, idle_timeout),
+        ) {
+            (Some(active), Some(idle)) => Some(active.min(idle)),
+            (only, None) | (None, only) => only,
+        }
+    }
+}
+
+#[cfg(feature = "dense-biflow")]
+impl BasicFlow {
+    /// An ordinary payload ACK can only advance the ACK highs if there is
+    /// no FIN awaiting an ACK. With an incomplete handshake, a SYN and an
+    /// expected serial together can promote it, requiring the ordinary path.
+    pub(in crate::flows) fn cache_acks(&self, highest: &mut [u32; 2]) -> u8 {
+        if self.saw_fin_fwd
+            || self.saw_fin_bwd
+            || (!self.tcp_handshake_completed
+                && self.saw_syn_fwd
+                && self.acks.get(ExpectedHandshake).is_some())
+        {
+            return 0;
+        }
+        let mut eligible = 0;
+        for (d, which) in [HighestForward, HighestBackward].into_iter().enumerate() {
+            if let Some(value) = self.acks.get(which) {
+                highest[d] = value;
+                eligible |= 1 << d;
+            }
+        }
+        eligible
+    }
+
+    /// Reject a regressing ACK here. It can still affect the separate
+    /// last-handshake-ACK observation, which is not the highest ACK.
+    pub(in crate::flows) fn advance_cached(ack: u32, previous: u32) -> bool {
+        acknowledges(Some(ack), Some(previous))
+    }
+
+    pub(in crate::flows) fn restore_acks(&mut self, highest: [u32; 2], dirty: u8) {
+        if dirty & 1 != 0 {
+            self.acks.set(HighestForward, highest[0]);
+            if !self.tcp_handshake_completed {
+                self.acks.set(HandshakeAck, highest[0]);
+            }
+        }
+        if dirty & 2 != 0 {
+            self.acks.set(HighestBackward, highest[1]);
+        }
     }
 }

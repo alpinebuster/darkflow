@@ -1,55 +1,68 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
+mod attachments;
+mod batch_pool;
+mod ebpf_objects;
+mod latency;
+mod promiscuous;
+mod replay;
+mod ring_drain;
+mod ring_sizes;
+mod ring_sources;
+#[cfg(feature = "verbs-ingress")]
+mod verbs;
+
+pub use replay::replay_bench;
+
+use std::collections::VecDeque;
 use std::io;
-use std::path::PathBuf;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::args::FlowType;
 use crate::debug;
 use crate::flow_tui::launch_packet_tui;
-use crate::packet_counts::PacketCountPerSecond;
-use crate::realtime_mode::PacketGraphMode;
-use crate::{flow_table::FlowTable, flows::flow::Flow, packet_features::PacketFeatures};
-use anyhow::Context;
-use aya::{
-    maps::{MapData, PerCpuArray, RingBuf},
-    programs::{
-        tc,
-        tc::{NlOptions, TcAttachOptions},
-        SchedClassifier, TcAttachType,
-    },
-    Ebpf,
+use crate::output::FlowSink;
+use crate::realtime_mode::{PacketGraphMode, PromiscuousMode};
+use crate::{
+    flow_key::ShardSelector,
+    flow_table::{finish_shard_workers, BatchCanonicalizer, FlowTable},
+    flows::flow::Flow,
+    packet_features::PacketFeatures,
 };
-use aya_log::EbpfLogger;
-use common::{EbpfEventIpv4, EbpfEventIpv6, REALTIME_EVENT_QUEUE_COUNT};
+use anyhow::Context;
+use attachments::Capture;
+use batch_pool::BatchPool;
+use common::{EbpfEventIpv4, EbpfEventIpv6};
+use latency::CaptureLatency;
 use log::{error, info};
+use promiscuous::PromiscuousMembership;
+use ring_drain::RingStats;
+use ring_sources::{
+    unexpected_source_exit, RingRouting, RingSource, RingSourcePipeline, Shutdown, SourceSelector,
+};
 use tokio::sync::watch;
 use tokio::{
-    io::unix::AsyncFd,
     signal,
     sync::mpsc::{self, Receiver, Sender},
-    sync::Mutex,
     task::JoinSet,
+    time::MissedTickBehavior,
 };
+
+use zerocopy::FromBytes;
 
 #[derive(Default)]
 struct RealtimeSourceStats {
+    ring: Option<RingStats>,
     events: AtomicU64,
+    ring_age_us_log2: [AtomicU64; 32],
     decode_and_shard_ns: AtomicU64,
     dispatch_enqueue_ns: AtomicU64,
     shard_send_wait_ns: AtomicU64,
-    packet_graph_ns: AtomicU64,
     total_event_ns: AtomicU64,
     send_errors: AtomicU64,
-}
-
-struct RealtimeEbpfCounters {
-    label: &'static str,
-    dropped_packets: PerCpuArray<MapData, u64>,
-    matched_packets: PerCpuArray<MapData, u64>,
-    submitted_events: PerCpuArray<MapData, u64>,
 }
 
 impl RealtimeSourceStats {
@@ -65,12 +78,23 @@ impl RealtimeSourceStats {
         self.shard_send_wait_ns.fetch_add(value, Ordering::Relaxed);
     }
 
-    fn add_packet_graph_ns(&self, value: u64) {
-        self.packet_graph_ns.fetch_add(value, Ordering::Relaxed);
-    }
-
     fn add_total_event_ns(&self, value: u64) {
         self.total_event_ns.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn sample_ring_age(&self, event: &[u8]) {
+        if !self.events.load(Ordering::Relaxed).is_multiple_of(64) {
+            return;
+        }
+        // Both event ABIs start with a native-endian CLOCK_MONOTONIC timestamp.
+        let Some(timestamp) = event.first_chunk::<8>() else {
+            return;
+        };
+        if let Ok(now_us) = read_clock_us(libc::CLOCK_MONOTONIC) {
+            let age_us = (now_us as u64).saturating_sub(u64::from_ne_bytes(*timestamp) / 1_000);
+            let bucket = age_us.max(1).ilog2().min(31) as usize;
+            self.ring_age_us_log2[bucket].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn increment_events(&self) {
@@ -87,11 +111,13 @@ fn elapsed_ns(start: Instant) -> u64 {
 }
 
 fn log_source_stats(label: &str, stats: &RealtimeSourceStats) {
+    if let Some(ring) = &stats.ring {
+        ring.log(label);
+    }
     let events = stats.events.load(Ordering::Relaxed);
     let decode_and_shard_ns = stats.decode_and_shard_ns.load(Ordering::Relaxed);
     let dispatch_enqueue_ns = stats.dispatch_enqueue_ns.load(Ordering::Relaxed);
     let shard_send_wait_ns = stats.shard_send_wait_ns.load(Ordering::Relaxed);
-    let packet_graph_ns = stats.packet_graph_ns.load(Ordering::Relaxed);
     let total_event_ns = stats.total_event_ns.load(Ordering::Relaxed);
     let send_errors = stats.send_errors.load(Ordering::Relaxed);
 
@@ -101,346 +127,431 @@ fn log_source_stats(label: &str, stats: &RealtimeSourceStats) {
     }
 
     info!(
-        "Realtime source {}: events={} total_ms={:.3} decode_ms={:.3} enqueue_wait_ms={:.3} shard_send_wait_ms={:.3} packet_graph_ms={:.3} avg_event_us={:.3} avg_enqueue_wait_us={:.3} avg_shard_send_wait_us={:.3} send_errors={}",
+        "Realtime source {}: events={} total_ms={:.3} decode_ms={:.3} enqueue_wait_ms={:.3} shard_send_wait_ms={:.3} avg_event_us={:.3} avg_enqueue_wait_us={:.3} avg_shard_send_wait_us={:.3} send_errors={}",
         label,
         events,
         total_event_ns as f64 / 1_000_000.0,
         decode_and_shard_ns as f64 / 1_000_000.0,
         dispatch_enqueue_ns as f64 / 1_000_000.0,
         shard_send_wait_ns as f64 / 1_000_000.0,
-        packet_graph_ns as f64 / 1_000_000.0,
         total_event_ns as f64 / events as f64 / 1_000.0,
         dispatch_enqueue_ns as f64 / events as f64 / 1_000.0,
         shard_send_wait_ns as f64 / events as f64 / 1_000.0,
         send_errors,
     );
+    let ring_age = stats
+        .ring_age_us_log2
+        .each_ref()
+        .map(|bucket| bucket.load(Ordering::Relaxed));
+    if ring_age.iter().any(|&count| count != 0) {
+        info!("Realtime source {label}: ring_age_us_log2={ring_age:?}");
+    }
 }
 
-const DEFAULT_SHARD_BATCH_SIZE: usize = 128;
+const DEFAULT_SHARD_BATCH_SIZE: usize = 512;
 const DEFAULT_SHARD_QUEUE_CAPACITY: usize = 512;
 const DEFAULT_SOURCE_DISPATCH_QUEUE_CAPACITY: usize = 1024;
+
+enum PipelineMode {
+    Capture,
+    Replay(FlowType),
+}
+
+/// Queue and batch sizes of the userspace stages behind the event rings.
+struct PipelineSettings {
+    shard_batch_size: usize,
+    shard_queue_capacity: usize,
+    source_dispatch_queue_capacity: usize,
+    recycle_shard_batches: bool,
+    simd_keys: bool,
+}
+
+impl PipelineSettings {
+    fn from_env(mode: PipelineMode) -> Self {
+        let basic_replay = matches!(mode, PipelineMode::Replay(FlowType::Basic));
+        let recycle = matches!(
+            mode,
+            PipelineMode::Capture | PipelineMode::Replay(FlowType::Basic | FlowType::Rustiflow)
+        );
+        Self {
+            shard_batch_size: read_env_usize(
+                "DARKFLOW_REALTIME_SHARD_BATCH_SIZE",
+                DEFAULT_SHARD_BATCH_SIZE,
+            ),
+            shard_queue_capacity: read_env_usize(
+                "DARKFLOW_REALTIME_SHARD_QUEUE_CAPACITY",
+                DEFAULT_SHARD_QUEUE_CAPACITY,
+            ),
+            source_dispatch_queue_capacity: read_env_usize(
+                "DARKFLOW_REALTIME_SOURCE_DISPATCH_QUEUE_CAPACITY",
+                DEFAULT_SOURCE_DISPATCH_QUEUE_CAPACITY,
+            ),
+            recycle_shard_batches: std::env::var_os("DARKFLOW_EXPERIMENT_RECYCLE_SHARD_BATCHES")
+                .map_or(recycle, |value| value == "1"),
+            simd_keys: std::env::var_os("DARKFLOW_EXPERIMENT_SIMD_FLOW_KEYS")
+                .map_or(basic_replay, |value| value != "0"),
+        }
+    }
+}
+
+struct FlowTableSettings {
+    active_timeout: u64,
+    idle_timeout: u64,
+    early_export: Option<NonZeroU64>,
+    expiration_check_interval: u64,
+}
+
+struct ShardBatchSender {
+    sender: Sender<Vec<PacketFeatures>>,
+    batch_pool: Option<Arc<BatchPool>>,
+}
+
+/// Spawns one flow-table worker per shard. Each worker exports its remaining
+/// flows once every sender for its shard is dropped.
+fn spawn_shard_workers<T: Flow>(
+    shard_count: NonZeroUsize,
+    settings: &PipelineSettings,
+    flow_table_settings: &FlowTableSettings,
+    exporter: &impl FlowSink<T>,
+    latency: Option<&Arc<CaptureLatency>>,
+) -> (Vec<ShardBatchSender>, JoinSet<u64>) {
+    debug!("Creating {} sharded FlowTables...", shard_count);
+    let mut workers = JoinSet::new();
+    let shard_senders = (0..shard_count.get())
+        .map(|index| {
+            let latency = latency.cloned();
+            let (sender, mut rx) =
+                mpsc::channel::<Vec<PacketFeatures>>(settings.shard_queue_capacity);
+            let batch_pool = settings
+                .recycle_shard_batches
+                .then(|| Arc::new(BatchPool::new()));
+            let worker_pool = batch_pool.clone();
+            let mut canonicalizer = BatchCanonicalizer::new(settings.simd_keys);
+            let mut flow_table = FlowTable::new(
+                flow_table_settings.active_timeout,
+                flow_table_settings.idle_timeout,
+                flow_table_settings.early_export,
+                exporter.shard_output(),
+                flow_table_settings.expiration_check_interval,
+            );
+
+            workers.spawn(async move {
+                let mut last_timestamp = None;
+                let mut processed = 0;
+                while let Some(packet_batch) = rx.recv().await {
+                    flow_table
+                        .process_batch(&packet_batch, &mut canonicalizer)
+                        .await;
+                    if let Some(stats) = &latency {
+                        stats.record(index, processed, &packet_batch);
+                    }
+                    processed += packet_batch.len() as u64;
+                    if let Some(packet) = packet_batch.last() {
+                        last_timestamp = Some(packet.timestamp_us);
+                    }
+                    if let Some(pool) = &worker_pool {
+                        pool.recycle(packet_batch);
+                    }
+                }
+                debug!("Shard finished processing packets");
+                // Handle flow exporting when the receiver is closed
+                if let Some(timestamp) = last_timestamp {
+                    flow_table.export_all_flows(timestamp).await;
+                }
+                processed
+            });
+            ShardBatchSender { sender, batch_pool }
+        })
+        .collect();
+    debug!("Sharded FlowTables created");
+    (shard_senders, workers)
+}
+
+/// A ring has one fixed record layout. Decode it directly into the
+/// batch, with the same length and layout checks for live and replay.
+#[derive(Clone, Copy)]
+enum EventDecoder {
+    Ipv4,
+    Ipv6,
+}
+
+impl EventDecoder {
+    #[inline(always)]
+    fn decode(self, bytes: &[u8], realtime_offset_us: i64) -> Option<PacketFeatures> {
+        Some(match self {
+            Self::Ipv4 => PacketFeatures::from_ebpf_event_ipv4(
+                EbpfEventIpv4::ref_from_bytes(bytes).ok()?,
+                realtime_offset_us,
+            ),
+            Self::Ipv6 => PacketFeatures::from_ebpf_event_ipv6(
+                EbpfEventIpv6::ref_from_bytes(bytes).ok()?,
+                realtime_offset_us,
+            ),
+        })
+    }
+}
+
+/// One event source's userspace stage: pick a shard per packet, batch per
+/// shard, and hand batches to the source's own dispatcher task so draining
+/// never waits on a shard queue directly.
+struct SourceBatcher {
+    shard_selector: SourceSelector,
+    shard_batch_size: usize,
+    pending_batches: Vec<PendingShardBatch>,
+    dispatch_sender: Sender<ShardDispatchBatch>,
+    stats: Option<Arc<RealtimeSourceStats>>,
+}
+
+struct PendingShardBatch {
+    packets: Vec<PacketFeatures>,
+    batch_pool: Option<Arc<BatchPool>>,
+}
+
+#[must_use]
+enum BatchProgress<F> {
+    Invalid,
+    Buffered,
+    Full(F),
+}
+
+impl SourceBatcher {
+    /// Creates the batcher and spawns its dispatcher into `handle_set`.
+    fn new(
+        handle_set: &mut JoinSet<anyhow::Result<()>>,
+        shard_senders: &[ShardBatchSender],
+        shard_selector: SourceSelector,
+        settings: &PipelineSettings,
+        stats: Option<Arc<RealtimeSourceStats>>,
+    ) -> Self {
+        let dispatch_sender = spawn_source_dispatcher(
+            handle_set,
+            shard_senders
+                .iter()
+                .map(|shard| shard.sender.clone())
+                .collect(),
+            settings.source_dispatch_queue_capacity,
+            stats.clone(),
+        );
+        Self {
+            shard_selector,
+            shard_batch_size: settings.shard_batch_size,
+            pending_batches: shard_senders
+                .iter()
+                .map(|shard| PendingShardBatch {
+                    packets: Vec::with_capacity(settings.shard_batch_size),
+                    batch_pool: shard.batch_pool.clone(),
+                })
+                .collect(),
+            dispatch_sender,
+            stats,
+        }
+    }
+
+    /// Decode and queue one event synchronously. Only a full batch can block.
+    fn push_event(
+        &mut self,
+        decode: impl FnOnce() -> Option<PacketFeatures>,
+    ) -> BatchProgress<impl std::future::Future<Output = ()> + '_> {
+        let event_start = self.stats.is_some().then(Instant::now);
+        let Some(packet_features) = decode() else {
+            return BatchProgress::Invalid;
+        };
+        let shard_index = self.shard_selector.shard_index(&packet_features);
+        if let (Some(stats), Some(event_start)) = (&self.stats, event_start) {
+            stats.add_decode_and_shard_ns(elapsed_ns(event_start));
+        }
+
+        let pending_batch = &mut self.pending_batches[shard_index];
+        pending_batch.packets.push(packet_features);
+        if pending_batch.packets.len() >= self.shard_batch_size {
+            return BatchProgress::Full(self.dispatch_full(shard_index, event_start));
+        }
+        self.record_event(event_start);
+        BatchProgress::Buffered
+    }
+
+    async fn dispatch_full(&mut self, shard_index: usize, event_start: Option<Instant>) {
+        enqueue_shard_batch(
+            &self.dispatch_sender,
+            &mut self.pending_batches[shard_index],
+            self.stats.as_ref(),
+            shard_index,
+        )
+        .await;
+        self.record_event(event_start);
+    }
+
+    fn record_event(&self, event_start: Option<Instant>) {
+        if let (Some(stats), Some(event_start)) = (&self.stats, event_start) {
+            stats.increment_events();
+            stats.add_total_event_ns(elapsed_ns(event_start));
+        }
+    }
+
+    /// Dispatches every partial batch, as a source does when its ring runs empty.
+    async fn flush(&mut self) {
+        for (shard_index, pending_batch) in self.pending_batches.iter_mut().enumerate() {
+            enqueue_shard_batch(
+                &self.dispatch_sender,
+                pending_batch,
+                self.stats.as_ref(),
+                shard_index,
+            )
+            .await;
+        }
+    }
+}
+
+async fn wait_for_stop() -> anyhow::Result<()> {
+    let interrupt = signal::ctrl_c();
+    #[cfg(feature = "gpu-fold")]
+    let interrupt = tokio::select! {
+        result = interrupt => result,
+        () = crate::gpu::failure() => anyhow::bail!("GPU worker unavailable"),
+    };
+    #[cfg(not(feature = "gpu-fold"))]
+    let interrupt = interrupt.await;
+    interrupt.context("waiting for Ctrl-C")
+}
 
 /// Starts the realtime processing of packets on the given interface.
 /// The function will return the number of packets dropped by the eBPF program.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_realtime<T>(
     interface: &str,
-    output_channel: Sender<T>,
+    exporter: impl FlowSink<T>,
     num_threads: u8,
     active_timeout: u64,
     idle_timeout: u64,
-    early_export: Option<u64>,
+    early_export: Option<NonZeroU64>,
     expiration_check_interval: u64,
     ingress_only: bool,
+    promiscuous_mode: PromiscuousMode,
     packet_graph_mode: PacketGraphMode,
 ) -> Result<u64, anyhow::Error>
 where
     T: Flow,
 {
-    let shard_batch_size = read_env_usize(
-        "DARKFLOW_REALTIME_SHARD_BATCH_SIZE",
-        DEFAULT_SHARD_BATCH_SIZE,
+    let table_settings = FlowTableSettings {
+        active_timeout,
+        idle_timeout,
+        early_export,
+        expiration_check_interval,
+    };
+    if std::env::var("DARKFLOW_EXPERIMENT_INGRESS").as_deref() == Ok("verbs") {
+        #[cfg(not(feature = "verbs-ingress"))]
+        anyhow::bail!("verbs requires a build with --features verbs-ingress");
+        #[cfg(feature = "verbs-ingress")]
+        {
+            anyhow::ensure!(
+                ingress_only
+                    && promiscuous_mode == PromiscuousMode::Disabled
+                    && packet_graph_mode == PacketGraphMode::Disabled,
+                "verbs requires --ingress-only without promiscuous mode or packet graph"
+            );
+            return verbs::run(
+                interface,
+                usize::from(num_threads),
+                table_settings,
+                exporter,
+            )
+            .await;
+        }
+    }
+    let settings = PipelineSettings::from_env(PipelineMode::Capture);
+    let shard_count =
+        NonZeroUsize::new(usize::from(num_threads)).context("thread count must be at least 1")?;
+    info!(
+        "Realtime workers={shard_count} batch={} shard_queue={} dispatch_queue={} recycle={}",
+        settings.shard_batch_size,
+        settings.shard_queue_capacity,
+        settings.source_dispatch_queue_capacity,
+        settings.recycle_shard_batches
     );
-    let shard_queue_capacity = read_env_usize(
-        "DARKFLOW_REALTIME_SHARD_QUEUE_CAPACITY",
-        DEFAULT_SHARD_QUEUE_CAPACITY,
-    );
-    let source_dispatch_queue_capacity = read_env_usize(
-        "DARKFLOW_REALTIME_SOURCE_DISPATCH_QUEUE_CAPACITY",
-        DEFAULT_SOURCE_DISPATCH_QUEUE_CAPACITY,
-    );
+    let routing = RingRouting::from_env(shard_count);
 
     // Needed for older kernels
     bump_memlock_rlimit();
 
     let realtime_offset_us = compute_realtime_offset_us()?;
 
-    // Load the eBPF programs and attach to the event arrays
-    let mut bpf_ingress_ipv4 = load_ebpf_ipv4(interface, TcAttachType::Ingress)?;
-    let mut bpf_ingress_ipv6 = load_ebpf_ipv6(interface, TcAttachType::Ingress)?;
-    let events_ingress_ipv4 = take_ring_buf_maps(&mut bpf_ingress_ipv4, "EVENTS_IPV4")?;
-    let dropped_packets_ingress_ipv4: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(bpf_ingress_ipv4.take_map("DROPPED_PACKETS").unwrap())?;
-    let matched_packets_ingress_ipv4: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(bpf_ingress_ipv4.take_map("MATCHED_PACKETS").unwrap())?;
-    let submitted_events_ingress_ipv4: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(bpf_ingress_ipv4.take_map("SUBMITTED_EVENTS").unwrap())?;
-    let events_ingress_ipv6 = take_ring_buf_maps(&mut bpf_ingress_ipv6, "EVENTS_IPV6")?;
-    let dropped_packets_ingress_ipv6: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(bpf_ingress_ipv6.take_map("DROPPED_PACKETS").unwrap())?;
-    let matched_packets_ingress_ipv6: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(bpf_ingress_ipv6.take_map("MATCHED_PACKETS").unwrap())?;
-    let submitted_events_ingress_ipv6: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(bpf_ingress_ipv6.take_map("SUBMITTED_EVENTS").unwrap())?;
-    let event_sources_v4;
-    let event_sources_v6;
-    let ebpf_counters;
+    // Join before attaching and declare first, so the membership is dropped
+    // only after every classifier has been detached.
+    let _promiscuous_membership = match promiscuous_mode {
+        PromiscuousMode::Enabled => {
+            let membership = PromiscuousMembership::join(interface)?;
+            info!("Holding {interface} in promiscuous mode until capture stops");
+            Some(membership)
+        }
+        PromiscuousMode::Disabled => None,
+    };
 
-    if !ingress_only {
-        let mut bpf_egress_ipv4 = load_ebpf_ipv4(interface, TcAttachType::Egress)?;
-        let mut bpf_egress_ipv6 = load_ebpf_ipv6(interface, TcAttachType::Egress)?;
-        let events_egress_ipv4 = take_ring_buf_maps(&mut bpf_egress_ipv4, "EVENTS_IPV4")?;
-        let dropped_packets_egress_ipv4: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(bpf_egress_ipv4.take_map("DROPPED_PACKETS").unwrap())?;
-        let matched_packets_egress_ipv4: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(bpf_egress_ipv4.take_map("MATCHED_PACKETS").unwrap())?;
-        let submitted_events_egress_ipv4: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(bpf_egress_ipv4.take_map("SUBMITTED_EVENTS").unwrap())?;
-        let events_egress_ipv6 = take_ring_buf_maps(&mut bpf_egress_ipv6, "EVENTS_IPV6")?;
-        let dropped_packets_egress_ipv6: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(bpf_egress_ipv6.take_map("DROPPED_PACKETS").unwrap())?;
-        let matched_packets_egress_ipv6: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(bpf_egress_ipv6.take_map("MATCHED_PACKETS").unwrap())?;
-        let submitted_events_egress_ipv6: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(bpf_egress_ipv6.take_map("SUBMITTED_EVENTS").unwrap())?;
-        event_sources_v4 = labeled_ringbuf_sources("egress-ipv4", events_egress_ipv4)
-            .into_iter()
-            .chain(labeled_ringbuf_sources("ingress-ipv4", events_ingress_ipv4))
-            .collect();
-        event_sources_v6 = labeled_ringbuf_sources("egress-ipv6", events_egress_ipv6)
-            .into_iter()
-            .chain(labeled_ringbuf_sources("ingress-ipv6", events_ingress_ipv6))
-            .collect();
-        ebpf_counters = vec![
-            RealtimeEbpfCounters {
-                label: "egress-ipv4",
-                dropped_packets: dropped_packets_egress_ipv4,
-                matched_packets: matched_packets_egress_ipv4,
-                submitted_events: submitted_events_egress_ipv4,
-            },
-            RealtimeEbpfCounters {
-                label: "ingress-ipv4",
-                dropped_packets: dropped_packets_ingress_ipv4,
-                matched_packets: matched_packets_ingress_ipv4,
-                submitted_events: submitted_events_ingress_ipv4,
-            },
-            RealtimeEbpfCounters {
-                label: "egress-ipv6",
-                dropped_packets: dropped_packets_egress_ipv6,
-                matched_packets: matched_packets_egress_ipv6,
-                submitted_events: submitted_events_egress_ipv6,
-            },
-            RealtimeEbpfCounters {
-                label: "ingress-ipv6",
-                dropped_packets: dropped_packets_ingress_ipv6,
-                matched_packets: matched_packets_ingress_ipv6,
-                submitted_events: submitted_events_ingress_ipv6,
-            },
-        ];
-    } else {
-        event_sources_v4 = labeled_ringbuf_sources("ingress-ipv4", events_ingress_ipv4);
-        event_sources_v6 = labeled_ringbuf_sources("ingress-ipv6", events_ingress_ipv6);
-        ebpf_counters = vec![
-            RealtimeEbpfCounters {
-                label: "ingress-ipv4",
-                dropped_packets: dropped_packets_ingress_ipv4,
-                matched_packets: matched_packets_ingress_ipv4,
-                submitted_events: submitted_events_ingress_ipv4,
-            },
-            RealtimeEbpfCounters {
-                label: "ingress-ipv6",
-                dropped_packets: dropped_packets_ingress_ipv6,
-                matched_packets: matched_packets_ingress_ipv6,
-                submitted_events: submitted_events_ingress_ipv6,
-            },
-        ];
-    }
+    let mut capture = Capture::attach(interface, ingress_only)?;
+    let (event_sources_v4, event_sources_v6) = capture.take_sources();
 
-    let mut shard_senders = Vec::with_capacity(num_threads as usize);
-    let enable_source_stats = std::env::var_os("DARKFLOW_REALTIME_STATS").is_some();
+    let stats = std::env::var_os("DARKFLOW_REALTIME_STATS");
+    let latency = stats
+        .as_ref()
+        .map(|_| Arc::new(CaptureLatency::new(shard_count.get(), realtime_offset_us)));
+    let enable_source_stats = stats.is_some_and(|mode| mode != "latency");
+    let mut handle_set = JoinSet::new();
+    let mut graph_tasks = JoinSet::new();
     let (packet_graph, packet_rx) = match packet_graph_mode {
         PacketGraphMode::Enabled => {
             let (packet_tx, packet_rx) = watch::channel(Vec::new());
-            (
-                Some(PacketGraphState {
-                    packet_counter: Arc::new(Mutex::new(PacketCountPerSecond::new())),
-                    packet_tx,
-                }),
-                Some(packet_rx),
-            )
+            let packet_graph = PacketGraphState {
+                packets_since_tick: Arc::new(AtomicU64::new(0)),
+            };
+            graph_tasks.spawn(packet_graph.clone().publish_intervals(packet_tx));
+            (Some(packet_graph), Some(packet_rx))
         }
         PacketGraphMode::Disabled => (None, None),
     };
 
-    debug!("Creating {} sharded FlowTables...", num_threads);
-    for _ in 0..num_threads {
-        let (tx, mut rx) = mpsc::channel::<Vec<PacketFeatures>>(shard_queue_capacity);
-        let mut flow_table = FlowTable::new(
-            active_timeout,
-            idle_timeout,
-            early_export,
-            output_channel.clone(),
-            expiration_check_interval,
-        );
+    let (shard_senders, workers) = spawn_shard_workers(
+        shard_count,
+        &settings,
+        &table_settings,
+        &exporter,
+        latency.as_ref(),
+    );
 
-        // Spawn a task per shard
-        tokio::spawn(async move {
-            let mut last_timestamp = None;
-            while let Some(packet_batch) = rx.recv().await {
-                for packet_features in packet_batch {
-                    last_timestamp = Some(packet_features.timestamp_us);
-                    flow_table.process_packet(&packet_features).await;
-                }
-            }
-            debug!("Shard finished processing packets");
-            // Handle flow exporting when the receiver is closed
-            if let Some(timestamp) = last_timestamp {
-                flow_table.export_all_flows(timestamp).await;
-            }
-        });
-        shard_senders.push(tx);
-    }
-    debug!("Sharded FlowTables created");
-
-    // Spawn a task per event source
-    let mut handle_set = JoinSet::new();
+    // Spawn a drain task and a dispatcher per event source
     let mut source_stats = Vec::new();
-
-    for (label, ebpf_event_source) in event_sources_v4 {
-        let shard_senders_clone = shard_senders.clone();
-        let packet_graph = packet_graph.clone();
-        let stats = enable_source_stats.then(|| Arc::new(RealtimeSourceStats::default()));
-        source_stats.push((label, stats.clone()));
-        let dispatch_sender = spawn_source_dispatcher(
-            &mut handle_set,
-            shard_senders_clone.clone(),
-            source_dispatch_queue_capacity,
-            stats.clone(),
+    let sources = event_sources_v4
+        .into_iter()
+        .map(|(index, label, ring_buf)| (index, label, ring_buf, EventDecoder::Ipv4))
+        .chain(
+            event_sources_v6
+                .into_iter()
+                .map(|(index, label, ring_buf)| (index, label, ring_buf, EventDecoder::Ipv6)),
         );
+    let sources = sources
+        .map(|(index, label, ring, decoder)| {
+            let stats = enable_source_stats.then(|| {
+                Arc::new(RealtimeSourceStats {
+                    ring: Some(RingStats::new(realtime_offset_us)),
+                    ..RealtimeSourceStats::default()
+                })
+            });
 
-        handle_set.spawn(async move {
-            // Wrap the RingBuf in AsyncFd to poll it with tokio
-            let mut async_ring_buf = AsyncFd::new(ebpf_event_source).unwrap();
-            let mut pending_batches =
-                create_pending_batches(num_threads as usize, shard_batch_size);
-
-            loop {
-                // Wait for data to be available in the ring buffer
-                let mut guard = async_ring_buf.readable_mut().await.unwrap();
-
-                let ring_buf = guard.get_inner_mut();
-                while let Some(event) = ring_buf.next() {
-                    let event_start = enable_source_stats.then(Instant::now);
-                    if let Some(packet_graph) = &packet_graph {
-                        let packet_graph_start = enable_source_stats.then(Instant::now);
-                        packet_graph.record_packet().await;
-                        if let (Some(stats), Some(packet_graph_start)) =
-                            (&stats, packet_graph_start)
-                        {
-                            stats.add_packet_graph_ns(elapsed_ns(packet_graph_start));
-                        }
-                    }
-                    let decode_start = enable_source_stats.then(Instant::now);
-                    let ebpf_event_ipv4: EbpfEventIpv4 =
-                        unsafe { std::ptr::read(event.as_ptr() as *const _) };
-                    let packet_features =
-                        PacketFeatures::from_ebpf_event_ipv4(&ebpf_event_ipv4, realtime_offset_us);
-                    let flow_key = packet_features.biflow_key_value();
-                    let shard_index = compute_shard_index(&flow_key, num_threads);
-                    if let (Some(stats), Some(decode_start)) = (&stats, decode_start) {
-                        stats.add_decode_and_shard_ns(elapsed_ns(decode_start));
-                    }
-                    pending_batches[shard_index].push(packet_features);
-
-                    if pending_batches[shard_index].len() >= shard_batch_size {
-                        enqueue_shard_batch(
-                            &dispatch_sender,
-                            &mut pending_batches[shard_index],
-                            stats.as_ref(),
-                            shard_index,
-                        )
-                        .await;
-                    }
-
-                    if let Some(stats) = &stats {
-                        stats.increment_events();
-                        if let Some(event_start) = event_start {
-                            stats.add_total_event_ns(elapsed_ns(event_start));
-                        }
-                    }
-                }
-
-                enqueue_pending_batches(&dispatch_sender, &mut pending_batches, stats.as_ref())
-                    .await;
-
-                // Clear the readiness state for the next iteration
-                guard.clear_ready();
+            source_stats.push((label, stats.clone()));
+            RingSource {
+                index,
+                ring,
+                decoder,
+                stats,
             }
-        });
+        })
+        .collect();
+    let sources = RingSourcePipeline {
+        shard_senders,
+        routing,
+        settings,
+        packet_graph,
+        realtime_offset_us,
     }
-
-    for (label, ebpf_event_source) in event_sources_v6 {
-        let shard_senders_clone = shard_senders.clone();
-        let packet_graph = packet_graph.clone();
-        let stats = enable_source_stats.then(|| Arc::new(RealtimeSourceStats::default()));
-        source_stats.push((label, stats.clone()));
-        let dispatch_sender = spawn_source_dispatcher(
-            &mut handle_set,
-            shard_senders_clone.clone(),
-            source_dispatch_queue_capacity,
-            stats.clone(),
-        );
-
-        handle_set.spawn(async move {
-            // Wrap the RingBuf in AsyncFd to poll it with tokio
-            let mut async_ring_buf = AsyncFd::new(ebpf_event_source).unwrap();
-            let mut pending_batches =
-                create_pending_batches(num_threads as usize, shard_batch_size);
-
-            loop {
-                // Wait for data to be available in the ring buffer
-                let mut guard = async_ring_buf.readable_mut().await.unwrap();
-
-                let ring_buf = guard.get_inner_mut();
-                while let Some(event) = ring_buf.next() {
-                    let event_start = enable_source_stats.then(Instant::now);
-                    if let Some(packet_graph) = &packet_graph {
-                        let packet_graph_start = enable_source_stats.then(Instant::now);
-                        packet_graph.record_packet().await;
-                        if let (Some(stats), Some(packet_graph_start)) =
-                            (&stats, packet_graph_start)
-                        {
-                            stats.add_packet_graph_ns(elapsed_ns(packet_graph_start));
-                        }
-                    }
-                    let decode_start = enable_source_stats.then(Instant::now);
-                    let ebpf_event_ipv6: EbpfEventIpv6 =
-                        unsafe { std::ptr::read(event.as_ptr() as *const _) };
-                    let packet_features =
-                        PacketFeatures::from_ebpf_event_ipv6(&ebpf_event_ipv6, realtime_offset_us);
-                    let flow_key = packet_features.biflow_key_value();
-                    let shard_index = compute_shard_index(&flow_key, num_threads);
-                    if let (Some(stats), Some(decode_start)) = (&stats, decode_start) {
-                        stats.add_decode_and_shard_ns(elapsed_ns(decode_start));
-                    }
-                    pending_batches[shard_index].push(packet_features);
-
-                    if pending_batches[shard_index].len() >= shard_batch_size {
-                        enqueue_shard_batch(
-                            &dispatch_sender,
-                            &mut pending_batches[shard_index],
-                            stats.as_ref(),
-                            shard_index,
-                        )
-                        .await;
-                    }
-
-                    if let Some(stats) = &stats {
-                        stats.increment_events();
-                        if let Some(event_start) = event_start {
-                            stats.add_total_event_ns(elapsed_ns(event_start));
-                        }
-                    }
-                }
-
-                enqueue_pending_batches(&dispatch_sender, &mut pending_batches, stats.as_ref())
-                    .await;
-
-                // Clear the readiness state for the next iteration
-                guard.clear_ready();
-            }
-        });
-    }
+    .start(&mut handle_set, sources)?;
 
     info!("Waiting for Ctrl-C...");
 
@@ -448,87 +559,49 @@ where
         let _ = launch_packet_tui(packet_rx).await;
     }
 
-    signal::ctrl_c().await?;
+    let capture_result = tokio::select! {
+        stop = wait_for_stop() => stop,
+        result = handle_set.join_next(), if !handle_set.is_empty() => {
+            Err(unexpected_source_exit(result))
+        }
+    };
+    let before_detach = latency.as_ref().map_or(0, |stats| stats.completed());
+    graph_tasks.shutdown().await;
 
-    // Fetch dropped packets counter from eBPF program before terminating
-    info!("Fetching dropped packet counters before exiting...");
-    let mut total_dropped = 0;
-    for counters in &ebpf_counters {
-        let dropped_packets =
-            read_per_cpu_counter(&counters.dropped_packets, counters.label, "dropped");
-        let matched_packets =
-            read_per_cpu_counter(&counters.matched_packets, counters.label, "matched");
-        let submitted_events =
-            read_per_cpu_counter(&counters.submitted_events, counters.label, "submitted");
-        total_dropped += dropped_packets;
-        info!(
-            "eBPF counters {}: matched_packets={}, submitted_events={}, dropped_packets={}",
-            counters.label, matched_packets, submitted_events, dropped_packets
-        );
-    }
-
-    info!("Total dropped packets before exit: {}", total_dropped);
+    // Detach first so the source tasks can finish draining finite rings.
+    let detach_result = capture.detach();
+    let shutdown = if detach_result.is_ok() {
+        Shutdown::Drain
+    } else {
+        Shutdown::Abort
+    };
+    let drain_result = sources.shutdown(shutdown, &mut handle_set).await;
+    let shard_result = finish_shard_workers(workers).await;
     for (label, stats) in &source_stats {
         if let Some(stats) = stats.as_ref() {
             log_source_stats(label, stats);
         }
     }
 
-    // Cancel the tasks reading ebpf events
-    handle_set.abort_all();
-
-    // Wait for all tasks to finish
-    while let Some(res) = handle_set.join_next().await {
-        match res {
-            Ok(_) => {
-                // Task should never finish by itself
-                error!("Event source task finished unexpectedly");
-            }
-            Err(e) if e.is_cancelled() => {
-                // Task was successfully cancelled
-                debug!("Task was cancelled as part of graceful shutdown");
-            }
-            Err(e) => {
-                // Log other types of errors
-                error!("Task failed: {:?}", e);
-            }
-        }
+    capture_result?;
+    detach_result?;
+    let decoded = drain_result?;
+    let processed = shard_result?;
+    let totals = capture.log_totals()?;
+    info!("Total dropped packets before exit: {}", totals.dropped);
+    anyhow::ensure!(
+        decoded == totals.submitted,
+        "realtime capture submitted {} events but decoded {decoded}",
+        totals.submitted,
+    );
+    anyhow::ensure!(
+        processed == decoded,
+        "realtime capture decoded {decoded} packets but flow shards processed {processed}",
+    );
+    if let Some(stats) = latency {
+        stats.log(before_detach);
     }
-
-    Ok(total_dropped)
-}
-
-fn read_per_cpu_counter(
-    counter_array: &PerCpuArray<MapData, u64>,
-    label: &str,
-    counter_name: &str,
-) -> u64 {
-    match counter_array.get(&0, 0) {
-        Ok(values) => values.iter().sum(),
-        Err(e) => {
-            error!(
-                "Failed to read {} counter for {}: {:?}",
-                counter_name, label, e
-            );
-            0
-        }
-    }
-}
-
-fn create_pending_batches(num_shards: usize, shard_batch_size: usize) -> Vec<Vec<PacketFeatures>> {
-    std::iter::repeat_with(|| Vec::with_capacity(shard_batch_size))
-        .take(num_shards)
-        .collect()
-}
-
-async fn enqueue_pending_batches(
-    dispatch_sender: &Sender<ShardDispatchBatch>,
-    pending_batches: &mut [Vec<PacketFeatures>],
-    stats: Option<&Arc<RealtimeSourceStats>>,
-) {
-    for (shard_index, pending_batch) in pending_batches.iter_mut().enumerate() {
-        enqueue_shard_batch(dispatch_sender, pending_batch, stats, shard_index).await;
-    }
+    Ok(totals.dropped)
 }
 
 struct ShardDispatchBatch {
@@ -537,7 +610,7 @@ struct ShardDispatchBatch {
 }
 
 fn spawn_source_dispatcher(
-    handle_set: &mut JoinSet<()>,
+    handle_set: &mut JoinSet<anyhow::Result<()>>,
     shard_senders: Vec<Sender<Vec<PacketFeatures>>>,
     source_dispatch_queue_capacity: usize,
     stats: Option<Arc<RealtimeSourceStats>>,
@@ -546,7 +619,7 @@ fn spawn_source_dispatcher(
         mpsc::channel::<ShardDispatchBatch>(source_dispatch_queue_capacity);
 
     handle_set.spawn(async move {
-        run_source_dispatcher(&shard_senders, &mut dispatch_receiver, stats.as_ref()).await;
+        run_source_dispatcher(&shard_senders, &mut dispatch_receiver, stats.as_ref()).await
     });
 
     dispatch_sender
@@ -556,36 +629,44 @@ async fn run_source_dispatcher(
     shard_senders: &[Sender<Vec<PacketFeatures>>],
     dispatch_receiver: &mut Receiver<ShardDispatchBatch>,
     stats: Option<&Arc<RealtimeSourceStats>>,
-) {
+) -> anyhow::Result<()> {
     while let Some(ShardDispatchBatch { shard_index, batch }) = dispatch_receiver.recv().await {
+        let handoff = stats
+            .and_then(|stats| stats.ring.as_ref())
+            .zip(batch.first())
+            .map(|(ring, first)| (ring, batch.len(), first.timestamp_us));
         let send_start = stats.as_ref().map(|_| Instant::now());
-        if let Err(e) = shard_senders[shard_index].send(batch).await {
+        if shard_senders[shard_index].send(batch).await.is_err() {
             if let Some(stats) = stats {
                 stats.increment_send_errors();
             }
-            error!(
-                "Failed to send packet batch to shard {}: {}",
-                shard_index, e
-            );
+            anyhow::bail!("packet queue for shard {shard_index} closed during dispatch");
+        } else if let Some((ring, records, first_timestamp_us)) = handoff {
+            ring.record_handoff(records, first_timestamp_us);
         }
         if let (Some(stats), Some(send_start)) = (stats, send_start) {
             stats.add_shard_send_wait_ns(elapsed_ns(send_start));
         }
     }
+    Ok(())
 }
 
 async fn enqueue_shard_batch(
     dispatch_sender: &Sender<ShardDispatchBatch>,
-    pending_batch: &mut Vec<PacketFeatures>,
+    pending_batch: &mut PendingShardBatch,
     stats: Option<&Arc<RealtimeSourceStats>>,
     shard_index: usize,
 ) {
-    if pending_batch.is_empty() {
+    if pending_batch.packets.is_empty() {
         return;
     }
 
-    let next_capacity = pending_batch.capacity().max(1);
-    let batch = std::mem::replace(pending_batch, Vec::with_capacity(next_capacity));
+    let replacement = pending_batch
+        .batch_pool
+        .as_ref()
+        .and_then(|pool| pool.try_take())
+        .unwrap_or_else(|| Vec::with_capacity(pending_batch.packets.capacity()));
+    let batch = std::mem::replace(&mut pending_batch.packets, replacement);
     let send_start = stats.as_ref().map(|_| Instant::now());
     if let Err(e) = dispatch_sender
         .send(ShardDispatchBatch { shard_index, batch })
@@ -605,34 +686,57 @@ async fn enqueue_shard_batch(
 }
 
 fn read_env_usize(var_name: &str, default_value: usize) -> usize {
-    std::env::var(var_name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(default_value)
-}
-
-#[derive(Clone)]
-struct PacketGraphState {
-    packet_counter: Arc<Mutex<PacketCountPerSecond>>,
-    packet_tx: watch::Sender<Vec<(u64, u64)>>,
-}
-
-impl PacketGraphState {
-    async fn record_packet(&self) {
-        let mut counter = self.packet_counter.lock().await;
-        counter.increment();
-        let recent_counts = counter.get_counts_for_last_intervals(100);
-        let _ = self.packet_tx.send(recent_counts);
+    let Some(value) = std::env::var_os(var_name) else {
+        return default_value;
+    };
+    match value.to_str().and_then(|s| s.parse::<NonZeroUsize>().ok()) {
+        Some(size) => size.get(),
+        None => {
+            log::warn!("Invalid {var_name}={value:?}, using {default_value}");
+            default_value
+        }
     }
 }
 
-fn compute_shard_index<H: Hash>(flow_key: &H, num_shards: u8) -> usize {
-    assert!(num_shards > 0, "num_shards must be greater than 0");
-    let mut hasher = DefaultHasher::new();
-    flow_key.hash(&mut hasher);
-    let hash = hasher.finish();
-    (hash % num_shards as u64) as usize
+const PACKET_GRAPH_INTERVAL: Duration = Duration::from_millis(100);
+const PACKET_GRAPH_INTERVALS: usize = 100;
+/// Events a source counts locally before adding them to the graph counter, so a
+/// ring that never drains empty still reports progress.
+const PACKET_GRAPH_RECORD_BATCH: u64 = 1024;
+
+/// Packets counted for the realtime graph since its last tick.
+#[derive(Clone)]
+struct PacketGraphState {
+    packets_since_tick: Arc<AtomicU64>,
+}
+
+impl PacketGraphState {
+    /// Sources add once per drained batch, keeping the shared counter off the
+    /// per-packet path.
+    fn record_packets(&self, packets: u64) {
+        self.packets_since_tick
+            .fetch_add(packets, Ordering::Relaxed);
+    }
+
+    /// Publishes per-interval packet counts, newest first, for the last
+    /// `PACKET_GRAPH_INTERVALS` ticks. Intervals without packets count as zero.
+    async fn publish_intervals(self, packet_tx: watch::Sender<Vec<(u64, u64)>>) {
+        let mut intervals = VecDeque::with_capacity(PACKET_GRAPH_INTERVALS + 1);
+        let mut ticker = tokio::time::interval(PACKET_GRAPH_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let interval_id = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since_epoch| {
+                    (since_epoch.as_millis() / PACKET_GRAPH_INTERVAL.as_millis()) as u64
+                });
+            let packets = self.packets_since_tick.swap(0, Ordering::Relaxed);
+            intervals.push_front((interval_id, packets));
+            intervals.truncate(PACKET_GRAPH_INTERVALS);
+            let _ = packet_tx.send(intervals.iter().copied().collect());
+        }
+    }
 }
 
 fn compute_realtime_offset_us() -> Result<i64, anyhow::Error> {
@@ -641,37 +745,8 @@ fn compute_realtime_offset_us() -> Result<i64, anyhow::Error> {
     Ok(realtime_us - monotonic_us)
 }
 
-fn labeled_ringbuf_sources(
-    label_prefix: &'static str,
-    ring_bufs: Vec<RingBuf<MapData>>,
-) -> Vec<(String, RingBuf<MapData>)> {
-    ring_bufs
-        .into_iter()
-        .enumerate()
-        .map(|(index, ring_buf)| (queue_label(label_prefix, index), ring_buf))
-        .collect()
-}
-
-fn queue_label(label_prefix: &'static str, index: usize) -> String {
+fn queue_label(label_prefix: &str, index: usize) -> String {
     format!("{label_prefix}-q{index}")
-}
-
-fn take_ring_buf_maps(
-    bpf: &mut Ebpf,
-    base_name: &str,
-) -> Result<Vec<RingBuf<MapData>>, anyhow::Error> {
-    let mut ring_bufs = Vec::with_capacity(REALTIME_EVENT_QUEUE_COUNT);
-
-    for index in 0..REALTIME_EVENT_QUEUE_COUNT {
-        let map_name = format!("{}_{}", base_name, index);
-        let ring_buf = RingBuf::try_from(
-            bpf.take_map(&map_name)
-                .with_context(|| format!("missing ring buffer map {}", map_name))?,
-        )?;
-        ring_bufs.push(ring_buf);
-    }
-
-    Ok(ring_bufs)
 }
 
 fn read_clock_us(clock_id: libc::clockid_t) -> Result<i64, anyhow::Error> {
@@ -700,128 +775,107 @@ fn bump_memlock_rlimit() {
     }
 }
 
-fn ebpf_binary_path(program_name: &str) -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target"));
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flows::rusti_flow::DarkFlow;
 
-    target_dir
-        .join("bpfel-unknown-none")
-        .join(profile)
-        .join(program_name)
-}
-
-fn tc_attach_type_label(tc_attach_type: TcAttachType) -> &'static str {
-    match tc_attach_type {
-        TcAttachType::Ingress => "ingress",
-        TcAttachType::Egress => "egress",
-        TcAttachType::Custom(_) => "custom",
-    }
-}
-
-fn load_ebpf_ipv4(interface: &str, tc_attach_type: TcAttachType) -> Result<Ebpf, anyhow::Error> {
-    let binary_path = ebpf_binary_path("darkflow-ebpf-ipv4");
-    let attach_label = tc_attach_type_label(tc_attach_type);
-    info!(
-        "Loading IPv4 eBPF binary {} for {} on {}",
-        binary_path.display(),
-        attach_label,
-        interface
-    );
-    let mut bpf_ipv4 = Ebpf::load_file(&binary_path).with_context(|| {
-        format!(
-            "Failed to load eBPF IPv4 binary from {}. Build it first with `cargo xtask ebpf-ipv4`.",
-            binary_path.display()
-        )
-    })?;
-
-    // Attach the eBPF program function
-    let _ = EbpfLogger::init(&mut bpf_ipv4);
-    match tc::qdisc_add_clsact(interface) {
-        Ok(()) => info!("Ensured clsact qdisc on {}", interface),
-        Err(e) => debug!("qdisc_add_clsact({}): {:?}", interface, e),
-    }
-
-    let program_egress_ipv4: &mut SchedClassifier =
-        bpf_ipv4.program_mut("tc_flow_track").unwrap().try_into()?;
-    info!(
-        "Loading IPv4 tc classifier for {} on {}",
-        attach_label, interface
-    );
-    program_egress_ipv4.load().map_err(|e| {
-        error!("Failed to load eBPF program: {:?}", e);
-        e
-    })?;
-    info!(
-        "Attaching IPv4 tc classifier to {} on {}",
-        attach_label, interface
-    );
-    program_egress_ipv4
-        .attach_with_options(
-            interface,
-            tc_attach_type,
-            TcAttachOptions::Netlink(NlOptions::default()),
-        )
-        .map_err(|e| {
-            error!("Failed to attach eBPF program: {:?}", e);
-            e
-        })?;
-    info!(
-        "Attached IPv4 tc classifier to {} on {}",
-        attach_label, interface
-    );
-
-    Ok(bpf_ipv4)
-}
-
-fn load_ebpf_ipv6(interface: &str, tc_attach_type: TcAttachType) -> Result<Ebpf, anyhow::Error> {
-    let binary_path = ebpf_binary_path("darkflow-ebpf-ipv6");
-    let attach_label = tc_attach_type_label(tc_attach_type);
-    info!(
-        "Loading IPv6 eBPF binary {} for {} on {}",
-        binary_path.display(),
-        attach_label,
-        interface
-    );
-    let mut bpf_ipv6 = Ebpf::load_file(&binary_path).with_context(|| {
-        format!(
-            "Failed to load eBPF IPv6 binary from {}. Build it first with `cargo xtask ebpf-ipv6`.",
-            binary_path.display()
-        )
-    })?;
-
-    // Attach the eBPF program function
-    let _ = EbpfLogger::init(&mut bpf_ipv6);
-    match tc::qdisc_add_clsact(interface) {
-        Ok(()) => info!("Ensured clsact qdisc on {}", interface),
-        Err(e) => debug!("qdisc_add_clsact({}): {:?}", interface, e),
+    #[tokio::test]
+    async fn shard_accounting_counts_packets_including_the_final_partial_batch() {
+        let (output, mut exports) = mpsc::channel::<DarkFlow>(8);
+        let settings = PipelineSettings {
+            shard_batch_size: 2,
+            shard_queue_capacity: 1,
+            source_dispatch_queue_capacity: 1,
+            recycle_shard_batches: true,
+            simd_keys: false,
+        };
+        let count = NonZeroUsize::new(2).unwrap();
+        let (senders, workers) = spawn_shard_workers(
+            count,
+            &settings,
+            &FlowTableSettings {
+                active_timeout: 60,
+                idle_timeout: 60,
+                early_export: None,
+                expiration_check_interval: 60,
+            },
+            &output,
+            None,
+        );
+        drop(output);
+        let mut sources = JoinSet::new();
+        let stats = Arc::new(RealtimeSourceStats::default());
+        let mut batcher = SourceBatcher::new(
+            &mut sources,
+            &senders,
+            SourceSelector::all(ShardSelector::new(count)),
+            &settings,
+            Some(stats.clone()),
+        );
+        drop(senders);
+        for timestamp_us in 1..=5 {
+            assert!(matches!(
+                batcher.push_event(|| None),
+                BatchProgress::Invalid
+            ));
+            match batcher.push_event(|| {
+                Some(PacketFeatures {
+                    timestamp_us,
+                    protocol: 17,
+                    ..Default::default()
+                })
+            }) {
+                BatchProgress::Invalid => panic!("valid packet rejected"),
+                BatchProgress::Buffered => assert_eq!(timestamp_us % 2, 1),
+                BatchProgress::Full(dispatch) => {
+                    assert_eq!(timestamp_us % 2, 0);
+                    dispatch.await;
+                }
+            }
+            assert_eq!(stats.events.load(Ordering::Relaxed), timestamp_us as u64);
+        }
+        batcher.flush().await;
+        drop(batcher);
+        ring_sources::finish_sources(&mut sources, Shutdown::Drain)
+            .await
+            .unwrap();
+        assert_eq!(finish_shard_workers(workers).await.unwrap(), 5);
+        assert_eq!(
+            exports.recv().await.unwrap().packet_len_stats.flow_count(),
+            5
+        );
+        assert!(exports.recv().await.is_none());
     }
 
-    let program_egress_ipv6: &mut SchedClassifier =
-        bpf_ipv6.program_mut("tc_flow_track").unwrap().try_into()?;
-    info!(
-        "Loading IPv6 tc classifier for {} on {}",
-        attach_label, interface
-    );
-    program_egress_ipv6.load()?;
-    info!(
-        "Attaching IPv6 tc classifier to {} on {}",
-        attach_label, interface
-    );
-    program_egress_ipv6.attach_with_options(
-        interface,
-        tc_attach_type,
-        TcAttachOptions::Netlink(NlOptions::default()),
-    )?;
-    info!(
-        "Attached IPv6 tc classifier to {} on {}",
-        attach_label, interface
-    );
+    #[tokio::test]
+    async fn cancelled_shard_invalidates_the_result_but_other_shards_finish() {
+        let mut workers = JoinSet::new();
+        workers.spawn(std::future::pending::<u64>()).abort();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        workers.spawn(async move {
+            tokio::task::yield_now().await;
+            sender.send(()).unwrap();
+            7
+        });
+        assert!(finish_shard_workers(workers).await.is_err());
+        receiver.await.unwrap();
+    }
 
-    Ok(bpf_ipv6)
+    #[test]
+    fn ring_decoders_require_exactly_one_packed_record() {
+        // The producer's IPv4 and IPv6 ABIs use 40 and 72 bytes respectively.
+        for (decoder, size) in [(EventDecoder::Ipv4, 40), (EventDecoder::Ipv6, 72)] {
+            let mut storage = [0u8; 74];
+            let bytes = &mut storage[1..];
+            bytes[..8].copy_from_slice(&12_345_u64.to_ne_bytes());
+            assert_eq!(
+                decoder.decode(&bytes[..size], 100).unwrap().timestamp_us,
+                112
+            );
+            assert!(decoder.decode(&[], 100).is_none());
+            assert!(decoder.decode(&bytes[..size - 1], 100).is_none());
+            assert!(decoder.decode(&bytes[..size + 1], 100).is_none());
+        }
+    }
 }

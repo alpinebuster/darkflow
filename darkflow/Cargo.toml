@@ -1,6 +1,6 @@
 [package]
 name = "darkflow"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 publish = false
 
@@ -11,9 +11,10 @@ clap = { version = "4.5.0", features = ["derive"] }
 csv = "1.3.0"
 serde = { version = "1.0.196", features = ["derive"] }
 common = { path = "../common" }
+zerocopy = { workspace = true, features = ["simd"] }
 anyhow = "1"
 log = "0.4"
-tokio = { version = "1.25", features = [
+tokio = { version = "1.54", features = [
     "macros",
     "rt",
     "rt-multi-thread",
@@ -24,22 +25,56 @@ tokio = { version = "1.25", features = [
 ] }
 bytes = "1"
 env_logger = "0.11"
+foldhash = "0.2"
+hashbrown = { version = "0.17.1", optional = true, default-features = false }
 chrono = "0.4.34"
-pcap = "2.0.0"
-pnet = "0.35.0"
+pcap-parser = "0.17.0"
 libc = "0.2.153"
 num_cpus = "1.14"
-confy = "0.6.1"
-crossterm = "0.28.1"
-tui = "0.19"
-strum = "0.26.3"
-strum_macros = "0.26.4"
+confy = "2.0.0"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap"] }
+arrow-schema = "60.2"
+httparse = "1.10"
+itoa = "1"
+ryu = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aya = { version = "0.13.0", features = ["async_tokio"] }
-aya-log = "0.2.1"
-pprof = { version = "0.14.1", features = ["flamegraph"] }
+aya = "0.16.0"
+aya-log = "0.4.0"
+pprof = { version = "0.15.0", features = ["flamegraph"], optional = true }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+io-uring = { version = "0.7.17", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[features]
+default = ["compact-biflow"]
+compact-flow = []
+compact-biflow = ["compact-flow"]
+# Batch ordered measurements in each compact flow while tracking TCP live.
+deferred-biflow = ["compact-biflow"]
+# Keep ordinary bidirectional updates and a staged key within two cache lines.
+dense-biflow = ["deferred-biflow"]
+# Track sparse TCP sequence coverage independently of measurement folds.
+sparse-biflow = ["dense-biflow"]
+# Track changing TCP windows and header layouts independently of timing.
+variable-biflow = ["sparse-biflow"]
+# Runtime opt-in for the separately built CUDA measurement worker.
+gpu-fold = ["deferred-biflow"]
+verbs-ingress = ["dep:cc"]
+io-uring-prefetch = ["dep:io-uring"]
+staged-flow-lookup = ["dep:hashbrown"]
+# Builds in the pprof sampler behind DARKFLOW_PROFILE_FLAMEGRAPH (Linux only).
+profiling = ["dep:pprof"]
+experiment-deadline-index = []
 
 [[bin]]
 name = "darkflow"
 path = "src/main.rs"
+
+[dev-dependencies]
+arrow-array = "60.2"
+tempfile = "3"

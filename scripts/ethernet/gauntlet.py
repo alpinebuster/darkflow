@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Tier 1 local pktgen worker and shared Ethernet trial helpers."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+from metrics import LoadWindow, wait_usage
+
+RATES = (1, 2.5, 5, 10, 20, 40, 100, 200, 400)
+# Untagged frame bytes including FCS, and integer packet percentages.
+SIZES = {
+    "min": [(64, 100)],
+    "256": [(256, 100)],
+    "364": [(364, 100)],
+    # Same mean as the fixed-size packet-rate probe, across five RX buckets.
+    "mix-364": [(100, 50), (250, 20), (500, 10), (622, 10), (1518, 10)],
+    "512": [(512, 100)],
+    "mtu": [(1518, 100)],
+    "jumbo": [(9018, 100)],
+    "caida-a": [(85, 28), (255, 8), (741, 4), (1286, 14), (1490, 46)],
+    "caida-b": [(81, 43), (248, 13), (753, 4), (1247, 8), (1503, 32)],
+}
+EXPORTS = {
+    "baseline": [],
+    "basic-csv": ["-f", "basic", "-o", "csv", "--header"],
+    "full-csv": ["-f", "darkflow", "-o", "csv", "--header"],
+    "full-parquet": ["-f", "darkflow", "-o", "parquet"],
+    "early-parquet": ["-f", "darkflow", "-o", "parquet", "--early-export", "2",
+                      "--expiration-check-interval", "1"],
+}
+NET = Path("/sys/class/net")
+PG = Path("/proc/net/pktgen")
+
+
+def frame_mix(size):
+    """Resolve a profile or an exact untagged frame size, including FCS."""
+    if size in SIZES:
+        return SIZES[size]
+    if re.fullmatch(r"[1-9][0-9]{1,3}", size) and 64 <= int(size) <= 9018:
+        return [(int(size), 100)]
+    raise ValueError(f"--size requires a profile or 64–9018 frame bytes, got {size!r}")
+
+
+def wire_bytes(size):
+    return sum((frame + 20) * weight / 100 for frame, weight in frame_mix(size))
+
+
+def target_pps(rate, size):
+    return round(rate * 1e9 / (8 * wire_bytes(size)))
+
+
+def create_output(path):
+    path.mkdir(parents=True, exist_ok=False)
+    if os.geteuid() == 0 and "SUDO_UID" in os.environ:
+        # Let the invoking researcher manage the generated files without sudo.
+        fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+        finally:
+            os.close(fd)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def pg_set(node, command):
+    node.write_text(command + "\n")
+    if "Result: ERROR" in node.read_text():
+        raise RuntimeError(f"{node} rejected {command}")
+
+
+def configure_pktgen(case, cpu, queue, stack, *, port_min):
+    thread = PG / f"kpktgend_{cpu}"
+    dev = PG / f"{case['tx']}@{cpu}"
+    pg_set(thread, f"add_device {dev.name}")
+    stack.callback(pg_set, thread, "rem_device_all")
+    mix = frame_mix(case["size"])
+    size = ("pkt_size " + str(mix[0][0] - 4) if len(mix) == 1 else
+            "imix_weights " + " ".join(f"{n-4},{weight}" for n, weight in mix))
+    burst = case["burst"]
+    # Pktgen paces groups. Keep the aggregate packet budget constant.
+    groups = round(target_pps(case["rate"], case["size"]) / burst)
+    pps = (groups + queue) // len(case["cpus"])
+    # Backstop if the controlling process disappears before timed stop.
+    count = pps * burst * (case["seconds"] + 2)
+    for cmd in ("clone_skb 0", f"burst {burst}", size, f"count {count}", f"ratep {pps}",
+                f"queue_map_min {queue}", f"queue_map_max {queue}", f"dst_mac {case['rx_mac']}",
+                "src_min 198.18.0.1", "src_max 198.18.0.1", "dst_min 198.19.0.1",
+                "dst_max 198.19.0.1", f"udp_dst_min {port_min}", "udp_dst_max 65535",
+                "flag UDPDST_RND"):
+        pg_set(dev, cmd)
+    if case.get("pktgen_unshared"):
+        pg_set(dev, "flag !SHARED")
+    if case.get("pktgen_no_timestamp"):
+        pg_set(dev, "flag NO_TIMESTAMP")
+    return dev
+
+
+def worker_totals(reports):
+    sent = errors = 0
+    starts, stops = [], []
+    for report in reports.values():
+        packets = re.search(r"pkts-sofar: (\d+)\s+errors: (\d+)", report)
+        window = re.search(r"started: (\d+)us\s+stopped: (\d+)us", report)
+        if not packets or not window or not int(packets[1]):
+            raise RuntimeError("missing worker traffic")
+        sent += int(packets[1])
+        errors += int(packets[2])
+        starts.append(int(window[1]))
+        stops.append(int(window[2]))
+    elapsed = (max(stops) - min(starts)) / 1e6
+    if elapsed <= 0:
+        raise RuntimeError("invalid pktgen window")
+    return sent, errors, elapsed
+
+
+def snapshot(out, phase, names):
+    for name in names:
+        for label, cmd in [("link", ["ip", "-s", "-j", "link", "show", "dev", name]),
+                           ("driver", ["ethtool", "-S", name])]:
+            with (out / f"{phase}-{name}-{label}.txt").open("w") as f:
+                subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
+
+
+def finish_capture(proc, out):
+    if proc.poll() is not None:
+        raise RuntimeError("capture stopped prematurely, see capture.log")
+    start = time.monotonic()
+    proc.send_signal(signal.SIGINT)
+    try:
+        usage = wait_usage(proc, 120)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise RuntimeError("capture flush timed out")
+    usage["capture_shutdown_s"] = time.monotonic() - start
+    write_json(out / "capture-usage.json", usage)
+    if proc.returncode:
+        raise RuntimeError(f"capture exited with status {proc.returncode}, see capture.log")
+
+
+def export_path(args):
+    extension = "csv" if "csv" in EXPORTS[args.export] else "parquet"
+    return args.out / f"flows.{extension}"
+
+
+def capture_command(args):
+    flags = EXPORTS[args.export]
+    threads = ["--threads", str(args.verbs_queues)] if getattr(args, "verbs_queues", None) else []
+    timeout = getattr(args, "active_timeout", None)
+    expiry = ["--active-timeout", str(timeout)] if timeout is not None else []
+    return [args.binary, *threads, *expiry, *flags, "--export-path", str(export_path(args)),
+            "realtime", args.rx] + ([] if getattr(args, "send_to_peer", False) else ["--ingress-only"])
+
+
+def start_capture(args, cleanup):
+    if args.export == "baseline":
+        return None
+    log = args.out / "capture.log"
+    stream = cleanup.enter_context(log.open("w"))
+    proc = subprocess.Popen(capture_command(args), stdout=stream, stderr=subprocess.STDOUT,
+                            env={**os.environ, "RUST_LOG": "info"}, start_new_session=True)
+    cleanup.callback(finish_capture, proc, args.out)
+    deadline = time.monotonic() + 30
+    while "Waiting for Ctrl-C" not in log.read_text(errors="replace"):
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError(f"capture failed to become ready, see {log}")
+        time.sleep(0.05)
+    return proc
+
+
+def capture_summary(args):
+    if args.export == "baseline":
+        return {}
+    log = (args.out / "capture.log").read_text(errors="replace")
+    counters = re.findall(r"matched_packets=(\d+), submitted_events=(\d+), dropped_packets=(\d+)", log)
+    export_bytes = export_path(args).stat().st_size
+    verbs = re.search(r"Verbs received_frames=(\d+), processed_packets=(\d+), port_buffer_misses=(\d+)", log)
+    if "Total dropped packets:" not in log or not (counters or verbs) or not export_bytes:
+        raise RuntimeError("missing final capture counters or export")
+    totals = dict(zip(("matched", "submitted", "ring_dropped"),
+                      map(sum, zip(*(map(int, row) for row in counters)))))
+    if verbs:
+        totals = dict(received_frames=int(verbs[1]), processed_packets=int(verbs[2]),
+                      port_buffer_misses=int(verbs[3]))
+    return {**totals, "export_bytes": export_bytes,
+            **json.loads((args.out / "capture-usage.json").read_text())}
+
+
+def run(args):
+    tx, rx = args.tx, args.rx
+    if tx == rx or any(name not in os.listdir(NET) for name in (tx, rx)):
+        raise ValueError("select two distinct host Ethernet interfaces")
+    for name in (tx, rx):
+        nic = NET / name
+        if (nic / "type").read_text().strip() != "1" or (nic / "carrier").read_text().strip() != "1":
+            raise ValueError(f"{name} needs an active Ethernet link")
+        if int((nic / "speed").read_text()) < args.rate * 1000:
+            raise ValueError(f"{name} negotiated below requested rate")
+    cpus = [int(cpu) for cpu in args.cpus.split(",")]
+    if len(set(cpus)) != len(cpus) or any(not (PG / f"kpktgend_{c}").exists() for c in cpus):
+        raise ValueError("select distinct online pktgen CPUs (load pktgen first)")
+    queues = sorted((NET / tx / "queues").glob("tx-*"))
+    if len(queues) < len(cpus):
+        raise ValueError("select at most one worker per TX queue")
+    if any(re.search(r"^(Running|Stopped):[^\S\n]*\S+", line)
+           for thread in PG.glob("kpktgend_*") for line in thread.read_text().splitlines()):
+        raise ValueError("pktgen already has devices configured in this namespace")
+
+    out = args.out
+    create_output(out)
+    pps = target_pps(args.rate, args.size)
+    mac = (NET / rx / "address").read_text().strip()
+    capture = capture_command(args)
+    write_json(out / "case.json", {**vars(args), "out": str(out), "target_pps": pps,
+               "frame_bytes_percent": SIZES[args.size], "rx_mac": mac, "kernel": os.uname().release,
+               "capture": capture if args.export != "baseline" else [],
+               "environment": {k: v for k, v in os.environ.items() if k.startswith("DARKFLOW_")}})
+    for name in (tx, rx):
+        with (out / f"{name}-config.txt").open("w") as f:
+            for opt in ([], ["-i"], ["-k"], ["-l"]):
+                subprocess.run(["ethtool", *opt, name], stdout=f, stderr=subprocess.STDOUT)
+
+    case = dict(tx=tx, size=args.size, rate=args.rate, cpus=cpus, rx_mac=mac,
+                seconds=args.seconds, burst=1)
+    with ExitStack() as cleanup:
+        devices = [configure_pktgen(case, cpu, i, cleanup, port_min=1024)
+                   for i, cpu in enumerate(cpus)]
+        proc = start_capture(args, cleanup)
+        snapshot(out, "before", (tx, rx))
+        ctrl = PG / "pgctrl"
+        window = LoadWindow(proc)
+        starter = subprocess.Popen(["sh", "-c", 'echo start > "$1"', "pktgen", str(ctrl)],
+                                   start_new_session=True)
+        try:
+            deadline = time.monotonic() + args.seconds
+            while time.monotonic() < deadline:
+                if starter.poll() is not None or (proc and proc.poll() is not None):
+                    raise RuntimeError("pktgen or capture stopped during the trial")
+                time.sleep(0.1)
+        finally:
+            ctrl.write_text("stop\n")
+            starter.wait(timeout=15)
+        load_metrics = window.finish()
+        time.sleep(1)
+        snapshot(out, "after", (tx, rx))
+        reports = {dev.name: dev.read_text() for dev in devices}
+        for name, report in reports.items():
+            (out / f"{name}.txt").write_text(report)
+    sent, errors, elapsed = worker_totals(reports)
+
+    def delta(name, direction):
+        def counter(phase):
+            path = out / f"{phase}-{name}-link.txt"
+            link = json.loads(path.read_text())[0]
+            return (link.get("stats64") or link["stats"])[direction]["packets"]
+        return counter("after") - counter("before")
+
+    rx_packets = delta(rx, "rx")
+    summary = {"pktgen_packets": sent, "pktgen_errors": errors,
+               "offered_fraction_of_target": sent / elapsed / pps, "tx_netdev_packets": delta(tx, "tx"),
+               "rx_netdev_packets": rx_packets, "generator_seconds": elapsed,
+               "pktgen_pps": sent / elapsed, "target_pps": pps,
+               "estimated_offered_wire_gbps": sent / elapsed * wire_bytes(args.size) * 8 / 1e9}
+    summary.update(load_metrics)
+    summary.update(capture_summary(args))
+    write_json(out / "summary.json", summary)
+    print(json.dumps(summary))
+    if not rx_packets or (proc and not summary["matched"]):
+        raise RuntimeError("no peer traffic observed, check cable, PF steering and counters")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    trial = sub.add_parser("run", help="exercise one dedicated directly cabled pair")
+    for name in ("tx", "rx", "cpus"):
+        trial.add_argument("--" + name, required=True)
+    trial.add_argument("--out", required=True, type=Path)
+    trial.add_argument("--rate", type=float, required=True, choices=RATES)
+    trial.add_argument("--size", required=True, choices=SIZES)
+    trial.add_argument("--export", required=True, choices=EXPORTS)
+    trial.add_argument("--binary", default="target/release/darkflow")
+    trial.add_argument("--seconds", type=int, default=15)
+    args = parser.parse_args()
+    if args.seconds < 1:
+        parser.error("--seconds must be positive")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    import fcntl
+    with open("/run/darkflow-pktgen.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(args)
+
+
+if __name__ == "__main__":
+    main()

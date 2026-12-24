@@ -1,5 +1,6 @@
+use crate::flows::row::Record;
 use crate::{flows::util::FlowExpireCause, packet_features::PacketFeatures};
-use pnet::packet::ip::IpNextHeaderProtocols;
+use common::ip_protocol;
 
 use super::util::FlowFeature;
 
@@ -8,10 +9,10 @@ pub struct IcmpStats {
     pub first_packet: bool,
     pub icmp_type: Option<u8>,
     pub icmp_code: Option<u8>,
-    pub echo_request_count: u32,
-    pub echo_reply_count: u32,
-    pub error_count: u32,
-    pub destination_unreachable_count: u32,
+    pub echo_request_count: i64,
+    pub echo_reply_count: i64,
+    pub error_count: i64,
+    pub destination_unreachable_count: i64,
 }
 
 impl IcmpStats {
@@ -37,7 +38,7 @@ impl IcmpStats {
 
     fn record_behavior(&mut self, packet: &PacketFeatures) {
         match packet.protocol {
-            protocol if protocol == IpNextHeaderProtocols::Icmp.0 => match packet.icmp_type {
+            protocol if protocol == ip_protocol::ICMP => match packet.icmp_type {
                 Some(8) => self.echo_request_count += 1,
                 Some(0) => self.echo_reply_count += 1,
                 Some(3) => {
@@ -47,7 +48,7 @@ impl IcmpStats {
                 Some(4 | 5 | 11 | 12) => self.error_count += 1,
                 _ => {}
             },
-            protocol if protocol == IpNextHeaderProtocols::Icmpv6.0 => match packet.icmp_type {
+            protocol if protocol == ip_protocol::ICMPV6 => match packet.icmp_type {
                 Some(128) => self.echo_request_count += 1,
                 Some(129) => self.echo_reply_count += 1,
                 Some(1) => {
@@ -64,9 +65,7 @@ impl IcmpStats {
 
 impl FlowFeature for IcmpStats {
     fn update(&mut self, packet: &PacketFeatures, _is_forward: bool, _last_timestamp_us: i64) {
-        if packet.protocol != IpNextHeaderProtocols::Icmp.0
-            && packet.protocol != IpNextHeaderProtocols::Icmpv6.0
-        {
+        if packet.protocol != ip_protocol::ICMP && packet.protocol != ip_protocol::ICMPV6 {
             return;
         }
 
@@ -84,16 +83,13 @@ impl FlowFeature for IcmpStats {
         // No active state to close
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{},{},{},{}",
-            self.get_type(),
-            self.get_code(),
-            self.echo_request_count,
-            self.echo_reply_count,
-            self.error_count,
-            self.destination_unreachable_count
-        )
+    fn write_fields(&self, output: &mut impl Record) {
+        output.field(self.get_type());
+        output.field(self.get_code());
+        output.field(self.echo_request_count);
+        output.field(self.echo_reply_count);
+        output.field(self.error_count);
+        output.field(self.destination_unreachable_count);
     }
 
     fn headers() -> String {

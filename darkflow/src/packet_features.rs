@@ -2,18 +2,15 @@
 use std::net::Ipv6Addr;
 use std::net::{IpAddr, Ipv4Addr};
 
+use common::{
+    ip_protocol,
+    ipv6_extensions::Ipv6Extension,
+    wire::{IcmpMessageHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+};
 #[cfg(target_os = "linux")]
 use common::{EbpfEventIpv4, EbpfEventIpv6};
 use log::debug;
-use pnet::packet::{
-    icmp::IcmpPacket,
-    ip::{IpNextHeaderProtocol, IpNextHeaderProtocols},
-    ipv4::Ipv4Packet,
-    ipv6::Ipv6Packet,
-    tcp::TcpPacket,
-    udp::UdpPacket,
-    Packet,
-};
+use zerocopy::FromBytes;
 
 use crate::flow_key::FlowKey;
 
@@ -36,14 +33,6 @@ impl Default for PacketFeatures {
             destination_port: 0,
             protocol: 0,
             timestamp_us: 0,
-            fin_flag: 0,
-            syn_flag: 0,
-            rst_flag: 0,
-            psh_flag: 0,
-            ack_flag: 0,
-            urg_flag: 0,
-            cwr_flag: 0,
-            ece_flag: 0,
             data_length: 0,
             header_length: 0,
             length: 0,
@@ -54,8 +43,7 @@ impl Default for PacketFeatures {
             icmp_code: None,
             flags: 0,
             ttl: 0,
-            ip_df: 0,
-            ip_mf: 0,
+            tcp_payload: None,
         }
     }
 }
@@ -67,14 +55,6 @@ pub struct PacketFeatures {
     pub destination_port: u16,
     pub protocol: u8,
     pub timestamp_us: i64,
-    pub fin_flag: u8,
-    pub syn_flag: u8,
-    pub rst_flag: u8,
-    pub psh_flag: u8,
-    pub ack_flag: u8,
-    pub urg_flag: u8,
-    pub cwr_flag: u8,
-    pub ece_flag: u8,
     pub data_length: u16,
     pub header_length: u8,
     pub length: u16,
@@ -83,11 +63,12 @@ pub struct PacketFeatures {
     pub sequence_number_ack: u32,
     pub icmp_type: Option<u8>,
     pub icmp_code: Option<u8>,
+    /// TCP control bits in wire order, zero for other protocols.
     pub flags: u8,
-
+    /// IPv4 TTL or IPv6 hop limit.
     pub ttl: u8,
-    pub ip_df: u8,
-    pub ip_mf: u8,
+    /// Complete TCP segment payload on selected ports, when enabled for pcap.
+    pub tcp_payload: Option<Box<[u8]>>,
 }
 
 impl PacketFeatures {
@@ -95,41 +76,31 @@ impl PacketFeatures {
     // Constructor to create PacketFeatures from EbpfEventIpv4
     pub fn from_ebpf_event_ipv4(event: &EbpfEventIpv4, realtime_offset_us: i64) -> Self {
         PacketFeatures {
-            source_ip: IpAddr::V4(Ipv4Addr::from(event.ipv4_source.to_be())),
-            destination_ip: IpAddr::V4(Ipv4Addr::from(event.ipv4_destination.to_be())),
+            source_ip: IpAddr::V4(Ipv4Addr::from(event.ipv4_source)),
+            destination_ip: IpAddr::V4(Ipv4Addr::from(event.ipv4_destination)),
             source_port: event.port_source,
             destination_port: event.port_destination,
             protocol: event.protocol,
             timestamp_us: monotonic_ns_to_epoch_us(event.timestamp_ns, realtime_offset_us),
-            fin_flag: get_tcp_flag(event.combined_flags, FIN_FLAG),
-            syn_flag: get_tcp_flag(event.combined_flags, SYN_FLAG),
-            rst_flag: get_tcp_flag(event.combined_flags, RST_FLAG),
-            psh_flag: get_tcp_flag(event.combined_flags, PSH_FLAG),
-            ack_flag: get_tcp_flag(event.combined_flags, ACK_FLAG),
-            urg_flag: get_tcp_flag(event.combined_flags, URG_FLAG),
-            cwr_flag: get_tcp_flag(event.combined_flags, CWR_FLAG),
-            ece_flag: get_tcp_flag(event.combined_flags, ECE_FLAG),
             data_length: event.data_length,
             header_length: event.header_length,
             length: event.length,
             window_size: event.window_size,
             sequence_number: event.sequence_number,
             sequence_number_ack: event.sequence_number_ack,
-            icmp_type: if event.protocol == IpNextHeaderProtocols::Icmp.0 {
+            icmp_type: if event.protocol == ip_protocol::ICMP {
                 Some(event.icmp_type)
             } else {
                 None
             },
-            icmp_code: if event.protocol == IpNextHeaderProtocols::Icmp.0 {
+            icmp_code: if event.protocol == ip_protocol::ICMP {
                 Some(event.icmp_code)
             } else {
                 None
             },
             flags: event.combined_flags,
-
             ttl: event.ttl,
-            ip_df: (event.ip_flags >> 1) & 1,
-            ip_mf: event.ip_flags & 1,
+            tcp_payload: None,
         }
     }
 
@@ -137,88 +108,109 @@ impl PacketFeatures {
     // Constructor to create PacketFeatures from EbpfEventIpv6
     pub fn from_ebpf_event_ipv6(event: &EbpfEventIpv6, realtime_offset_us: i64) -> Self {
         PacketFeatures {
-            source_ip: IpAddr::V6(Ipv6Addr::from(event.ipv6_source.to_be())),
-            destination_ip: IpAddr::V6(Ipv6Addr::from(event.ipv6_destination.to_be())),
+            source_ip: IpAddr::V6(Ipv6Addr::from(event.ipv6_source)),
+            destination_ip: IpAddr::V6(Ipv6Addr::from(event.ipv6_destination)),
             source_port: event.port_source,
             destination_port: event.port_destination,
             protocol: event.protocol,
             timestamp_us: monotonic_ns_to_epoch_us(event.timestamp_ns, realtime_offset_us),
-            fin_flag: get_tcp_flag(event.combined_flags, FIN_FLAG),
-            syn_flag: get_tcp_flag(event.combined_flags, SYN_FLAG),
-            rst_flag: get_tcp_flag(event.combined_flags, RST_FLAG),
-            psh_flag: get_tcp_flag(event.combined_flags, PSH_FLAG),
-            ack_flag: get_tcp_flag(event.combined_flags, ACK_FLAG),
-            urg_flag: get_tcp_flag(event.combined_flags, URG_FLAG),
-            cwr_flag: get_tcp_flag(event.combined_flags, CWR_FLAG),
-            ece_flag: get_tcp_flag(event.combined_flags, ECE_FLAG),
             data_length: event.data_length,
             header_length: event.header_length,
             length: event.length,
             window_size: event.window_size,
             sequence_number: event.sequence_number,
             sequence_number_ack: event.sequence_number_ack,
-            icmp_type: if event.protocol == IpNextHeaderProtocols::Icmpv6.0 {
+            icmp_type: if event.protocol == ip_protocol::ICMPV6 {
                 Some(event.icmp_type)
             } else {
                 None
             },
-            icmp_code: if event.protocol == IpNextHeaderProtocols::Icmpv6.0 {
+            icmp_code: if event.protocol == ip_protocol::ICMPV6 {
                 Some(event.icmp_code)
             } else {
                 None
             },
             flags: event.combined_flags,
-
-            ttl: event.hop_limit,
-            ip_df: if event.ipv6_is_fragmented == 1 {0} else {1},
-            ip_mf: event.mf,
+            ttl: event.ttl,
+            tcp_payload: None,
         }
     }
 
-    // Constructor to create PacketFeatures from an IPv4 packet
-    pub fn from_ipv4_packet(packet: &Ipv4Packet, timestamp_us: i64) -> Option<Self> {
-        if packet.get_fragment_offset() > 0 {
+    /// Decodes an IPv4 packet that starts at `packet`. Bytes past the
+    /// declared total length, such as Ethernet padding, are ignored.
+    pub fn from_ipv4_packet(
+        packet: &[u8],
+        timestamp_us: i64,
+        capture_tcp_payload: bool,
+    ) -> Option<Self> {
+        let (header, _) = Ipv4Header::ref_from_prefix(packet).ok()?;
+        if header.fragment_offset() > 0 {
             return None;
         }
 
-        let ttl = packet.get_ttl();
-        let flags = packet.get_flags();
-        // bit 0    | bit 1 | bit 2
-        // ------------------------
-        // Reserved | DF    | MF
-        let df = ((flags & 0b010) != 0) as u8;
-        let mf = ((flags & 0b001) != 0) as u8;
-
+        let header_length = header.header_length();
+        let length = header.total_length.get();
+        let transport_length = if capture_tcp_payload && !header.more_fragments() {
+            usize::from(length).checked_sub(header_length)
+        } else {
+            None
+        };
+        // An IHL below the minimum still leaves the fixed header in front.
+        let payload = packet
+            .get(header_length.max(size_of::<Ipv4Header>())..)
+            .map_or(&[][..], |rest| {
+                &rest[..rest
+                    .len()
+                    .min(usize::from(length).saturating_sub(header_length))]
+            });
         extract_packet_features_transport(
-            packet.get_source().into(),
-            packet.get_destination().into(),
-            packet.get_next_level_protocol(),
-            timestamp_us,
-            packet.get_total_length(),
-            packet.payload(),
-            ttl,
-            df,
-            mf,
+            Self {
+                source_ip: Ipv4Addr::from(header.source).into(),
+                destination_ip: Ipv4Addr::from(header.destination).into(),
+                protocol: header.protocol,
+                timestamp_us,
+                length,
+                ttl: header.ttl,
+                ..Self::default()
+            },
+            payload,
+            transport_length,
         )
     }
 
-    // Constructor to create PacketFeatures from an IPv6 packet
-    pub fn from_ipv6_packet(packet: &Ipv6Packet, timestamp_us: i64) -> Option<Self> {
-        let (protocol, payload) = skip_ipv6_extension_headers(packet)?;
-
-        let ttl = packet.get_hop_limit();
-        let (is_fragmented, mf) = parse_ipv6_frag_flags(packet);
-
+    /// Decodes an IPv6 packet that starts at `packet`. Bytes past the
+    /// declared payload length are ignored.
+    pub fn from_ipv6_packet(
+        packet: &[u8],
+        timestamp_us: i64,
+        capture_tcp_payload: bool,
+    ) -> Option<Self> {
+        let (header, rest) = Ipv6Header::ref_from_prefix(packet).ok()?;
+        let declared_length = header.payload_length.get();
+        let ip_payload = &rest[..rest.len().min(usize::from(declared_length))];
+        let (protocol, payload, fragmented) =
+            skip_ipv6_extension_headers(header.next_header, ip_payload)?;
+        let transport_length = if capture_tcp_payload && !fragmented {
+            usize::from(declared_length).checked_sub(ip_payload.len() - payload.len())
+        } else {
+            None
+        };
         extract_packet_features_transport(
-            packet.get_source().into(),
-            packet.get_destination().into(),
-            protocol,
-            timestamp_us,
-            packet.packet().len() as u16,
+            Self {
+                source_ip: Ipv6Addr::from(header.source).into(),
+                destination_ip: Ipv6Addr::from(header.destination).into(),
+                protocol,
+                timestamp_us,
+                length: if capture_tcp_payload {
+                    declared_length.saturating_add(40)
+                } else {
+                    packet.len() as u16
+                },
+                ttl: header.hop_limit,
+                ..Self::default()
+            },
             payload,
-            ttl,
-            if is_fragmented == 1 {0} else {1},
-            mf,
+            transport_length,
         )
     }
 
@@ -232,13 +224,9 @@ impl PacketFeatures {
         )
     }
 
-    pub fn biflow_key_value(&self) -> FlowKey {
-        self.flow_key_value().canonical()
+    pub fn has_flag(&self, flag: u8) -> bool {
+        self.flags & flag != 0
     }
-}
-
-fn get_tcp_flag(value: u8, flag: u8) -> u8 {
-    ((value & flag) != 0) as u8
 }
 
 #[cfg(target_os = "linux")]
@@ -246,175 +234,87 @@ fn monotonic_ns_to_epoch_us(timestamp_ns: u64, realtime_offset_us: i64) -> i64 {
     realtime_offset_us + (timestamp_ns / 1_000) as i64
 }
 
-fn skip_ipv6_extension_headers<'a>(
-    packet: &'a Ipv6Packet<'a>,
-) -> Option<(IpNextHeaderProtocol, &'a [u8])> {
+fn skip_ipv6_extension_headers(
+    mut next_header: u8,
+    mut payload: &[u8],
+) -> Option<(u8, &[u8], bool)> {
     const MAX_EXTENSION_HEADERS: usize = 8;
-    const HOP_BY_HOP: u8 = 0;
-    const ROUTING: u8 = 43;
-    const FRAGMENT: u8 = 44;
-    const ESP: u8 = 50;
-    const AUTHENTICATION: u8 = 51;
-    const DESTINATION_OPTIONS: u8 = 60;
-    const MOBILITY: u8 = 135;
-    const HIP: u8 = 139;
-    const SHIM6: u8 = 140;
-
-    let mut next_header = packet.get_next_header();
-    let mut payload = packet.payload();
+    let mut fragmented = false;
 
     for _ in 0..MAX_EXTENSION_HEADERS {
-        let header_len = match next_header.0 {
-            HOP_BY_HOP | ROUTING | DESTINATION_OPTIONS | MOBILITY | HIP | SHIM6 => {
-                if payload.len() < 8 {
-                    return None;
-                }
-                (usize::from(payload[1]) + 1) * 8
-            }
-            FRAGMENT => {
-                if payload.len() < 8 {
-                    return None;
-                }
-
-                let fragment_offset_field = u16::from_be_bytes([payload[2], payload[3]]);
-                let fragment_offset = (fragment_offset_field & 0xfff8) >> 3;
-                if fragment_offset > 0 {
-                    return None;
-                }
-
-                8
-            }
-            AUTHENTICATION => {
-                if payload.len() < 8 {
-                    return None;
-                }
-                (usize::from(payload[1]) + 2) * 4
-            }
-            ESP => return None,
-            _ => return Some((next_header, payload)),
+        let Some(extension) = Ipv6Extension::from_next_header(next_header) else {
+            return Some((next_header, payload, fragmented));
         };
+        let prefix = *payload.first_chunk::<4>()?;
+        let header_len = extension.header_length(prefix)?;
+        fragmented |= matches!(extension, Ipv6Extension::Fragment) && prefix[3] & 1 != 0;
 
-        if payload.len() < header_len {
-            return None;
-        }
-
-        next_header = IpNextHeaderProtocol(payload[0]);
-        payload = &payload[header_len..];
+        next_header = prefix[0];
+        payload = payload.get(header_len..)?;
     }
 
-    Some((next_header, payload))
+    Some((next_header, payload, fragmented))
 }
 
+// Both IP parsers pass a partially filled PacketFeatures by value. Inline
+// the transport step so they can build the result in one place.
+#[inline(always)]
 fn extract_packet_features_transport(
-    source_ip: IpAddr,
-    destination_ip: IpAddr,
-    protocol: IpNextHeaderProtocol,
-    timestamp_us: i64,
-    total_length: u16,
+    mut features: PacketFeatures,
     packet: &[u8],
-    ttl: u8,
-    df: u8,
-    mf: u8,
+    declared_transport_length: Option<usize>,
 ) -> Option<PacketFeatures> {
-    match protocol {
-        IpNextHeaderProtocols::Tcp => {
-            let tcp_packet = TcpPacket::new(packet)?;
-            Some(PacketFeatures {
-                source_ip,
-                destination_ip,
-                source_port: tcp_packet.get_source(),
-                destination_port: tcp_packet.get_destination(),
-                protocol: protocol.0,
-                timestamp_us,
-                fin_flag: get_tcp_flag(tcp_packet.get_flags(), FIN_FLAG),
-                syn_flag: get_tcp_flag(tcp_packet.get_flags(), SYN_FLAG),
-                rst_flag: get_tcp_flag(tcp_packet.get_flags(), RST_FLAG),
-                psh_flag: get_tcp_flag(tcp_packet.get_flags(), PSH_FLAG),
-                ack_flag: get_tcp_flag(tcp_packet.get_flags(), ACK_FLAG),
-                urg_flag: get_tcp_flag(tcp_packet.get_flags(), URG_FLAG),
-                cwr_flag: get_tcp_flag(tcp_packet.get_flags(), CWR_FLAG),
-                ece_flag: get_tcp_flag(tcp_packet.get_flags(), ECE_FLAG),
-                data_length: tcp_packet.payload().len() as u16,
-                header_length: tcp_packet.get_data_offset() * 4,
-                length: total_length,
-                window_size: tcp_packet.get_window(),
-                sequence_number: tcp_packet.get_sequence(),
-                sequence_number_ack: tcp_packet.get_acknowledgement(),
-                icmp_type: None,
-                icmp_code: None,
-                flags: tcp_packet.get_flags(),
-                ttl,
-                ip_df: df,
-                ip_mf: mf,
-            })
+    match features.protocol {
+        ip_protocol::TCP => {
+            let (tcp, _) = TcpHeader::ref_from_prefix(packet).ok()?;
+            features.source_port = tcp.source_port.get();
+            features.destination_port = tcp.destination_port.get();
+            features.flags = tcp.flags;
+            features.header_length = tcp.header_length();
+            // A data offset below the minimum still leaves the fixed header in front.
+            let payload_start = usize::from(features.header_length).max(size_of::<TcpHeader>());
+            features.data_length = packet.len().saturating_sub(payload_start) as u16;
+            features.window_size = tcp.window.get();
+            features.sequence_number = tcp.sequence_number.get();
+            features.sequence_number_ack = tcp.acknowledgement_number.get();
+            if let Some(end) = declared_transport_length {
+                let start = usize::from(features.header_length);
+                if let Some(length) = end.checked_sub(start).filter(|_| start >= 20) {
+                    features.data_length = length as u16;
+                    if length <= 16 * 1024
+                        && crate::flows::features::application::ApplicationProtocol::from_ports(
+                            features.source_port,
+                            features.destination_port,
+                        )
+                        .is_some()
+                    {
+                        features.tcp_payload = packet.get(start..end).map(Box::from);
+                    }
+                }
+            }
         }
-        IpNextHeaderProtocols::Udp => {
-            let udp_packet = UdpPacket::new(packet)?;
-            Some(PacketFeatures {
-                source_ip,
-                destination_ip,
-                source_port: udp_packet.get_source(),
-                destination_port: udp_packet.get_destination(),
-                protocol: protocol.0,
-                timestamp_us,
-                fin_flag: 0,
-                syn_flag: 0,
-                rst_flag: 0,
-                psh_flag: 0,
-                ack_flag: 0,
-                urg_flag: 0,
-                cwr_flag: 0,
-                ece_flag: 0,
-                data_length: udp_packet.payload().len() as u16,
-                header_length: 8, // Fixed header size for UDP
-                length: total_length,
-                window_size: 0,         // No window size for UDP
-                sequence_number: 0,     // No sequence number for UDP
-                sequence_number_ack: 0, // No sequence number ACK for UDP
-                icmp_type: None,
-                icmp_code: None,
-                flags: 0, // No flags for UDP
-                ttl: 0,
-                ip_df: 0,
-                ip_mf: 0,
-            })
+        ip_protocol::UDP => {
+            let (udp, payload) = UdpHeader::ref_from_prefix(packet).ok()?;
+            features.source_port = udp.source_port.get();
+            features.destination_port = udp.destination_port.get();
+            features.data_length = payload.len() as u16;
+            features.header_length = 8;
         }
-        IpNextHeaderProtocols::Icmp | IpNextHeaderProtocols::Icmpv6 => {
-            let icmp_packet = IcmpPacket::new(packet)?;
-            Some(PacketFeatures {
-                source_ip,
-                destination_ip,
-                source_port: 0,
-                destination_port: 0,
-                protocol: protocol.0,
-                timestamp_us,
-                fin_flag: 0,
-                syn_flag: 0,
-                rst_flag: 0,
-                psh_flag: 0,
-                ack_flag: 0,
-                urg_flag: 0,
-                cwr_flag: 0,
-                ece_flag: 0,
-                data_length: icmp_packet.payload().len() as u16,
-                header_length: 8, // Fixed header size for ICMP
-                length: total_length,
-                window_size: 0,         // No window size for ICMP
-                sequence_number: 0,     // No sequence number for ICMP
-                sequence_number_ack: 0, // No sequence number ACK for ICMP
-                icmp_type: Some(icmp_packet.get_icmp_type().0),
-                icmp_code: Some(icmp_packet.get_icmp_code().0),
-                flags: 0, // No flags for ICMP
-                ttl: 0,
-                ip_df: 0,
-                ip_mf: 0,
-            })
+        ip_protocol::ICMP | ip_protocol::ICMPV6 => {
+            // Like the realtime programs, require and count the full 8-byte
+            // header, including its message-specific second word.
+            let (icmp, payload) = IcmpMessageHeader::ref_from_prefix(packet).ok()?;
+            features.data_length = payload.len() as u16;
+            features.header_length = size_of::<IcmpMessageHeader>() as u8;
+            features.icmp_type = Some(icmp.header.icmp_type);
+            features.icmp_code = Some(icmp.header.code);
         }
         _ => {
             debug!("Unsupported protocol in packet!");
-            None
+            return None;
         }
     }
+    Some(features)
 }
 
 fn is_extension_header(proto: IpNextHeaderProtocol) -> bool {

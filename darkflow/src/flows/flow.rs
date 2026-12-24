@@ -2,14 +2,26 @@ use std::net::IpAddr;
 
 use crate::packet_features::PacketFeatures;
 
-use super::util::FlowExpireCause;
+use super::{
+    features::connection_history::{Connection, ConnectionCounts},
+    util::FlowExpireCause,
+};
 
 /// `Flow` defines the behavior of a network flow.
 ///
 /// This trait should be implemented by structures that represent
 /// a network flow, providing mechanisms to update the flow state
-/// and to dump its current state into a string format.
+/// and to export its current state as typed fields.
 pub trait Flow: Send + Sync + 'static + Clone {
+    const CAPTURE_TCP_PAYLOAD: bool = false;
+    const USES_CONNECTION_HISTORY: bool = false;
+
+    fn connection(&self) -> Option<Connection> {
+        None
+    }
+
+    fn set_connection_counts(&mut self, _counts: ConnectionCounts) {}
+
     /// Constructs a new `Flow`.
     ///
     /// Initializes a `Flow` instance with the provided parameters, setting up
@@ -17,7 +29,8 @@ pub trait Flow: Send + Sync + 'static + Clone {
     ///
     /// ### Arguments
     ///
-    /// * `flow_key` - A unique identifier for the flow.
+    /// * `flow_key` - An explicit identifier or `None` to format the forward
+    ///   endpoints and protocol only when an exporter needs the identifier.
     /// * `ipv4_source` - The source IPv4 address.
     /// * `port_source` - The source port.
     /// * `ipv4_destination` - The destination IPv4 address.
@@ -29,7 +42,7 @@ pub trait Flow: Send + Sync + 'static + Clone {
     ///
     /// Returns a new instance of `Flow`.
     fn new(
-        flow_key: String,
+        flow_key: impl Into<Option<String>>,
         ipv4_source: IpAddr,
         port_source: u16,
         ipv4_destination: IpAddr,
@@ -50,13 +63,15 @@ pub trait Flow: Send + Sync + 'static + Clone {
     ///
     /// ### Returns
     ///
-    /// Returns an `boolean` indicating if the flow is terminated.
+    /// Return true when this packet terminates the flow. The table exports
+    /// it immediately, so include this packet and finalize pending features
+    /// before returning true. BasicFlow determines the termination cause.
     fn update_flow(&mut self, packet: &PacketFeatures, fwd: bool) -> bool;
 
     /// Closes the flow and performs final calculations.
     ///
-    /// This method is called when a flow is being terminated, either due to
-    /// timeouts, TCP termination, or exporter shutdown.
+    /// The table calls this for timeouts, early snapshots and exporter
+    /// shutdown. Packet-driven termination is handled by `update_flow`.
     ///
     /// ### Arguments
     ///
@@ -64,41 +79,21 @@ pub trait Flow: Send + Sync + 'static + Clone {
     /// * `cause` - The reason for closing the flow
     fn close_flow(&mut self, timestamp_us: i64, cause: FlowExpireCause);
 
-    /// Dumps the current state of the flow.
-    ///
-    /// This method returns a string representation of the current state of the flow.
-    ///
-    /// ### Returns
-    ///
-    /// Returns a `String` that represents the current state of the flow.
+    fn write_fields(&self, output: &mut impl super::row::Record);
+    fn write_clean_fields(&self, output: &mut impl super::row::Record);
+
+    #[cfg(test)]
     fn dump(&self) -> String {
-        let mut output = String::new();
-        self.append_to_csv_row(&mut output);
-        output
+        let mut row = String::new();
+        self.write_fields(&mut super::row::CsvRow::new(&mut row));
+        row
     }
 
-    /// Appends the current state of the flow to an existing CSV row buffer.
-    fn append_to_csv_row(&self, output: &mut String) {
-        output.push_str(&self.dump());
-    }
-
-    /// Dumps the current state of the flow without contaminant features.
-    ///
-    /// This only dump those features whose semantics will not change due to the future evolution of flow.
-    /// Suitable for online/early classification!
-    ///
-    /// ### Returns
-    ///
-    /// Returns a `String` that represents the current state of the flow without contaminant features.
+    #[cfg(test)]
     fn dump_without_contamination(&self) -> String {
-        let mut output = String::new();
-        self.append_to_csv_row_without_contamination(&mut output);
-        output
-    }
-
-    /// Appends the contamination-free state of the flow to an existing CSV row buffer.
-    fn append_to_csv_row_without_contamination(&self, output: &mut String) {
-        output.push_str(&self.dump_without_contamination());
+        let mut row = String::new();
+        self.write_clean_fields(&mut super::row::CsvRow::new(&mut row));
+        row
     }
 
     /// Returns the first timestamp of the flow.
@@ -147,4 +142,10 @@ pub trait Flow: Send + Sync + 'static + Clone {
         active_timeout: u64,
         idle_timeout: u64,
     ) -> (bool, FlowExpireCause);
+
+    /// Earliest timestamp at which a currently live flow could time out, or
+    /// `None` if no representable timestamp can reach a timeout. Packet updates
+    /// can only move this bound later. Use `is_expired` to decide the cause.
+    #[cfg(feature = "experiment-deadline-index")]
+    fn expiration_deadline_us(&self, active_timeout: u64, idle_timeout: u64) -> Option<i64>;
 }

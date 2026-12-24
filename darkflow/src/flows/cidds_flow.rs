@@ -1,6 +1,7 @@
+use crate::flows::row::{fields, Record};
 use std::net::IpAddr;
 
-use pnet::packet::ip::IpNextHeaderProtocols;
+use common::ip_protocol;
 
 use crate::flows::util::iana_port_mapping;
 use crate::packet_features::PacketFeatures;
@@ -23,11 +24,9 @@ pub struct CiddsFlow {
 impl CiddsFlow {
     fn format_protocol(&self, protocol: u8) -> &str {
         match protocol {
-            p if p == IpNextHeaderProtocols::Tcp.0 => "TCP",
-            p if p == IpNextHeaderProtocols::Udp.0 => "UDP",
-            p if p == IpNextHeaderProtocols::Icmp.0 || p == IpNextHeaderProtocols::Icmpv6.0 => {
-                "ICMP"
-            }
+            p if p == ip_protocol::TCP => "TCP",
+            p if p == ip_protocol::UDP => "UDP",
+            p if p == ip_protocol::ICMP || p == ip_protocol::ICMPV6 => "ICMP",
             _ => "OTHER",
         }
     }
@@ -35,7 +34,7 @@ impl CiddsFlow {
 
 impl Flow for CiddsFlow {
     fn new(
-        flow_id: String,
+        flow_id: impl Into<Option<String>>,
         ipv4_source: IpAddr,
         port_source: u16,
         ipv4_destination: IpAddr,
@@ -76,9 +75,9 @@ impl Flow for CiddsFlow {
         self.packet_stats.close(timestamp_us, cause);
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{},{},{},{},{},{},{},{}",
+    fn write_fields(&self, output: &mut impl Record) {
+        fields!(
+            output,
             self.basic_flow.ip_source,
             self.basic_flow.port_source,
             self.basic_flow.ip_destination,
@@ -88,8 +87,8 @@ impl Flow for CiddsFlow {
             self.basic_flow.get_flow_duration_msec(),
             self.packet_stats.flow_total(),
             self.packet_stats.flow_count(),
-            self.tcp_flag_stats.get_flags(),
-        )
+            self.tcp_flag_stats.get_flags().as_str(),
+        );
     }
 
     fn get_features() -> String {
@@ -108,17 +107,17 @@ impl Flow for CiddsFlow {
         .join(",")
     }
 
-    fn dump_without_contamination(&self) -> String {
-        format!(
-            "{},{},{},{},{},{},{}",
+    fn write_clean_fields(&self, output: &mut impl Record) {
+        fields!(
+            output,
             iana_port_mapping(self.basic_flow.port_source),
             iana_port_mapping(self.basic_flow.port_destination),
             self.format_protocol(self.basic_flow.protocol),
             self.basic_flow.get_flow_duration_msec(),
             self.packet_stats.flow_total(),
             self.packet_stats.flow_count(),
-            self.tcp_flag_stats.get_flags(),
-        )
+            self.tcp_flag_stats.get_flags().as_str(),
+        );
     }
 
     fn get_features_without_contamination() -> String {
@@ -146,5 +145,11 @@ impl Flow for CiddsFlow {
     ) -> (bool, FlowExpireCause) {
         self.basic_flow
             .is_expired(timestamp_us, active_timeout, idle_timeout)
+    }
+
+    #[cfg(feature = "experiment-deadline-index")]
+    fn expiration_deadline_us(&self, active_timeout: u64, idle_timeout: u64) -> Option<i64> {
+        self.basic_flow
+            .expiration_deadline_us(active_timeout, idle_timeout)
     }
 }

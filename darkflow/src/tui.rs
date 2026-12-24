@@ -1,19 +1,21 @@
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent};
-use crossterm::execute;
-use crossterm::terminal::{
+use log::error;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use log::error;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
+use std::num::NonZeroU64;
 use std::{fs, io};
-use strum::VariantNames;
-use tui::backend::{Backend, CrosstermBackend};
-use tui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use tui::style::{Color, Modifier, Style};
-use tui::text::{Span, Spans, Text};
-use tui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
-use tui::{Frame, Terminal};
 
 use crate::args::{Commands, ConfigFile, ExportConfig, ExportMethodType, FlowType, OutputConfig};
 
@@ -26,25 +28,14 @@ pub struct Config {
 
 impl Config {
     fn reset() -> Self {
+        let defaults = ConfigFile::default();
         Config {
-            config: ExportConfig {
-                features: FlowType::Darkflow,
-                active_timeout: 3600,
-                idle_timeout: 120,
-                early_export: None,
-                threads: None,
-                expiration_check_interval: 60,
-            },
-            output: OutputConfig {
-                output: ExportMethodType::Csv,
-                export_path: None,
-                header: true,
-                drop_contaminant_features: false,
-                packet_graph: false,
-            },
+            config: defaults.config,
+            output: defaults.output,
             command: Commands::Realtime {
                 interface: String::from("eth0"),
                 ingress_only: false,
+                promiscuous: false,
             },
         }
     }
@@ -152,7 +143,7 @@ impl App {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppFocus {
     TitleBar,
     Menu,
@@ -165,6 +156,7 @@ enum AppFocus {
     CommandArgumentInput,
     OutputArgumentInput,
     IngressOnlyInput,
+    PromiscuousInput,
     PacketGraphInput,
     ThreadsInput,
     EarlyExportInput,
@@ -177,11 +169,14 @@ enum AppFocus {
 async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
-) -> Result<Option<Config>, Box<dyn Error>> {
+) -> Result<Option<Config>, Box<dyn Error>>
+where
+    B::Error: 'static,
+{
     loop {
         terminal.draw(|f| ui_main_screen(f, app))?;
 
-        if crossterm::event::poll(std::time::Duration::from_millis(100))? {
+        if event::poll(std::time::Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
                 match app.focus {
                     AppFocus::TitleBar => {
@@ -202,6 +197,7 @@ async fn run_app<B: Backend>(
                     AppFocus::CommandArgumentInput => handle_command_argument_input(key, app)?,
                     AppFocus::OutputArgumentInput => handle_output_argument_input(key, app)?,
                     AppFocus::IngressOnlyInput
+                    | AppFocus::PromiscuousInput
                     | AppFocus::PacketGraphInput
                     | AppFocus::HeaderInput
                     | AppFocus::DropContaminantFeaturesInput => {
@@ -311,15 +307,18 @@ fn handle_flow_type_input(key: KeyEvent, app: &mut App) -> Result<(), Box<dyn Er
         }
         KeyCode::Down => {
             let i = match app.flow_type_state.selected() {
-                Some(i) if i < FlowType::VARIANTS.len() - 1 => i + 1,
-                _ => FlowType::VARIANTS.len() - 1,
+                Some(i) if i < FlowType::ALL.len() - 1 => i + 1,
+                _ => FlowType::ALL.len() - 1,
             };
             app.flow_type_state.select(Some(i));
         }
         KeyCode::Enter => {
-            if let Some(i) = app.flow_type_state.selected() {
-                let selected = FlowType::VARIANTS[i];
-                app.config.config.features = selected.parse().unwrap();
+            if let Some(&flow_type) = app
+                .flow_type_state
+                .selected()
+                .and_then(|i| FlowType::ALL.get(i))
+            {
+                app.config.config.features = flow_type;
                 app.focus = AppFocus::Menu;
             }
         }
@@ -380,7 +379,7 @@ fn handle_numeric_input(
                             if value == 0 { None } else { Some(value as u8) }
                     }
                     AppFocus::EarlyExportInput => {
-                        app.config.config.early_export = if value == 0 { None } else { Some(value) }
+                        app.config.config.early_export = NonZeroU64::new(value)
                     }
                     _ => {}
                 }
@@ -423,8 +422,14 @@ fn handle_boolean_input(
                     *ingress_only = !*ingress_only;
                 }
             }
+            AppFocus::PromiscuousInput => {
+                if let Commands::Realtime { promiscuous, .. } = &mut app.config.command {
+                    *promiscuous = !*promiscuous;
+                }
+            }
             AppFocus::PacketGraphInput => {
-                if let ExportMethodType::Csv = &app.config.output.output {
+                if let ExportMethodType::Csv | ExportMethodType::Parquet = &app.config.output.output
+                {
                     app.config.output.packet_graph = !app.config.output.packet_graph;
                 }
             }
@@ -438,7 +443,10 @@ fn handle_boolean_input(
             _ => {}
         },
         KeyCode::Enter => {
-            app.focus = AppFocus::Menu;
+            app.focus = match focus {
+                AppFocus::IngressOnlyInput => AppFocus::PromiscuousInput,
+                _ => AppFocus::Menu,
+            };
         }
         KeyCode::Esc => {
             match focus {
@@ -447,8 +455,15 @@ fn handle_boolean_input(
                         *ingress_only = false;
                     }
                 }
+                AppFocus::PromiscuousInput => {
+                    if let Commands::Realtime { promiscuous, .. } = &mut app.config.command {
+                        *promiscuous = false;
+                    }
+                }
                 AppFocus::PacketGraphInput => {
-                    if let ExportMethodType::Csv = &app.config.output.output {
+                    if let ExportMethodType::Csv | ExportMethodType::Parquet =
+                        &app.config.output.output
+                    {
                         app.config.output.packet_graph = false;
                     }
                 }
@@ -474,7 +489,7 @@ fn handle_selection_input(
 ) -> Result<(), Box<dyn Error>> {
     let (state, max_index) = match focus {
         AppFocus::CommandSelection => (&mut app.command_state, 1),
-        AppFocus::OutputSelection => (&mut app.output_state, 1),
+        AppFocus::OutputSelection => (&mut app.output_state, 2),
         _ => return Ok(()),
     };
     match key.code {
@@ -498,6 +513,7 @@ fn handle_selection_input(
                     app.config.command = Commands::Realtime {
                         interface: String::new(),
                         ingress_only: false,
+                        promiscuous: false,
                     };
                     app.focus = AppFocus::CommandArgumentInput;
                 }
@@ -511,6 +527,11 @@ fn handle_selection_input(
             },
             AppFocus::OutputSelection => match state.selected() {
                 Some(0) => {
+                    app.config.output.output = ExportMethodType::Parquet;
+                    app.config.output.export_path = None;
+                    app.focus = AppFocus::OutputArgumentInput;
+                }
+                Some(2) => {
                     app.config.output.output = ExportMethodType::Print;
                     app.config.output.export_path = None;
                     app.focus = AppFocus::Menu;
@@ -563,9 +584,11 @@ fn handle_command_argument_input(key: KeyEvent, app: &mut App) -> Result<(), Box
                 Commands::Realtime {
                     interface,
                     ingress_only,
+                    promiscuous,
                 } => {
                     interface.clear();
                     *ingress_only = false;
+                    *promiscuous = false;
                 }
                 Commands::Pcap { path } => {
                     path.clear();
@@ -581,9 +604,11 @@ fn handle_command_argument_input(key: KeyEvent, app: &mut App) -> Result<(), Box
 fn handle_output_argument_input(key: KeyEvent, app: &mut App) -> Result<(), Box<dyn Error>> {
     match key.code {
         KeyCode::Char(c) => {
-            if let Some(ref mut export_path) = app.config.output.export_path {
-                export_path.push(c);
-            }
+            app.config
+                .output
+                .export_path
+                .get_or_insert_with(String::new)
+                .push(c);
         }
         KeyCode::Backspace => {
             if let Some(ref mut export_path) = app.config.output.export_path {
@@ -591,12 +616,13 @@ fn handle_output_argument_input(key: KeyEvent, app: &mut App) -> Result<(), Box<
             }
         }
         KeyCode::Enter => {
+            if app.config.output.export_path.as_deref() == Some("") {
+                app.config.output.export_path = None;
+            }
             app.focus = AppFocus::PacketGraphInput;
         }
         KeyCode::Left | KeyCode::Esc => {
-            if let Some(ref mut export_path) = app.config.output.export_path {
-                export_path.clear();
-            }
+            app.config.output.export_path = None;
             app.focus = AppFocus::Menu;
         }
         _ => {}
@@ -623,6 +649,7 @@ fn handle_config_file_input(key: KeyEvent, app: &mut App) -> Result<(), Box<dyn 
                         command: Commands::Realtime {
                             interface: String::from("eth0"),
                             ingress_only: false,
+                            promiscuous: false,
                         },
                     },
                     Err(_) => Config::reset(),
@@ -671,8 +698,8 @@ fn handle_config_file_save_input(key: KeyEvent, app: &mut App) -> Result<(), Box
     Ok(())
 }
 
-fn ui_main_screen<B: Backend>(f: &mut Frame<B>, app: &App) {
-    let size = f.size();
+fn ui_main_screen(f: &mut Frame, app: &App) {
+    let size = f.area();
 
     let background = Block::default().style(Style::default().bg(Color::Black));
 
@@ -738,7 +765,7 @@ fn ui_main_screen<B: Backend>(f: &mut Frame<B>, app: &App) {
     render_popups(f, app, size);
 }
 
-fn render_title_buttons<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
+fn render_title_buttons(f: &mut Frame, app: &App, area: Rect) {
     let buttons_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(
@@ -804,7 +831,7 @@ fn create_button<'a>(label: &'a str, selected: bool, color: Color) -> Paragraph<
         .alignment(Alignment::Center)
 }
 
-fn render_menu<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
+fn render_menu(f: &mut Frame, app: &App, area: Rect) {
     let menu_items: Vec<ListItem> = app
         .main_menu_items
         .iter()
@@ -840,12 +867,12 @@ fn render_menu<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
     f.render_stateful_widget(menu, area, &mut app.main_menu_state.clone());
 }
 
-fn render_content<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
+fn render_content(f: &mut Frame, app: &App, area: Rect) {
     match app.main_menu_state.selected() {
         Some(0) => {
-            let items: Vec<ListItem> = FlowType::VARIANTS
-                .iter()
-                .map(|s| ListItem::new(*s))
+            let items: Vec<ListItem> = FlowType::ALL
+                .into_iter()
+                .map(|flow_type| ListItem::new(flow_type.name()))
                 .collect();
             render_selectable_list(
                 f,
@@ -868,7 +895,11 @@ fn render_content<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
             );
         }
         Some(2) => {
-            let items = vec![ListItem::new("Print"), ListItem::new("Csv")];
+            let items = vec![
+                ListItem::new("Parquet"),
+                ListItem::new("Csv"),
+                ListItem::new("Print"),
+            ];
             render_selectable_list(
                 f,
                 area,
@@ -933,8 +964,8 @@ fn render_content<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
     }
 }
 
-fn render_selectable_list<B: Backend>(
-    f: &mut Frame<B>,
+fn render_selectable_list(
+    f: &mut Frame,
     area: Rect,
     items: Vec<ListItem>,
     title: &str,
@@ -962,13 +993,7 @@ fn render_selectable_list<B: Backend>(
     f.render_stateful_widget(list, area, &mut state.clone());
 }
 
-fn render_input_paragraph<B: Backend>(
-    f: &mut Frame<B>,
-    area: Rect,
-    input: &str,
-    title: &str,
-    focus: bool,
-) {
+fn render_input_paragraph(f: &mut Frame, area: Rect, input: &str, title: &str, focus: bool) {
     let paragraph = Paragraph::new(input)
         .block(
             Block::default()
@@ -985,7 +1010,7 @@ fn render_input_paragraph<B: Backend>(
     f.render_widget(paragraph, area);
 }
 
-fn render_boolean_choice<B: Backend>(f: &mut Frame<B>, area: Rect, is_true_selected: bool) {
+fn render_boolean_choice(f: &mut Frame, area: Rect, is_true_selected: bool) {
     let true_button = create_button(" True ", is_true_selected, Color::Green);
     let false_button = create_button(" False ", !is_true_selected, Color::Red);
 
@@ -998,44 +1023,50 @@ fn render_boolean_choice<B: Backend>(f: &mut Frame<B>, area: Rect, is_true_selec
     f.render_widget(false_button, buttons_layout[1]);
 }
 
-fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
+fn render_current_selections(f: &mut Frame, app: &App, area: Rect) {
     let mut selections = vec![
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Feature Set: "),
             Span::styled(
                 format!("{:?}", app.config.config.features),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Output Method: "),
             Span::styled(
                 format!("{:?}", app.config.output.output),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Output Path: "),
             Span::styled(
-                format!("{:?}", app.config.output.export_path),
+                app.config.output.export_path.as_deref().unwrap_or(
+                    match app.config.output.output {
+                        ExportMethodType::Parquet => "output.parquet",
+                        ExportMethodType::Csv => "output.csv",
+                        ExportMethodType::Print => "—",
+                    },
+                ),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Packet Graph: "),
             Span::styled(
                 format!("{:?}", app.config.output.packet_graph),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Active Timeout: "),
             Span::styled(
                 format!("{}", app.config.config.active_timeout),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Idle Timeout: "),
             Span::styled(
                 format!("{}", app.config.config.idle_timeout),
@@ -1043,8 +1074,8 @@ fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect
             ),
         ])),
         ListItem::new(Text::from(vec![
-            Spans::from(vec![Span::raw("Expiration Check")]),
-            Spans::from(vec![
+            Line::from(vec![Span::raw("Expiration Check")]),
+            Line::from(vec![
                 Span::raw("Interval: "),
                 Span::styled(
                     format!("{}", app.config.config.expiration_check_interval),
@@ -1052,21 +1083,21 @@ fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect
                 ),
             ]),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Threads: "),
             Span::styled(
                 format!("{:?}", app.config.config.threads),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Early Export: "),
             Span::styled(
                 format!("{:?}", app.config.config.early_export),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
-        ListItem::new(Spans::from(vec![
+        ListItem::new(Line::from(vec![
             Span::raw("Header: "),
             Span::styled(
                 format!("{}", app.config.output.header),
@@ -1074,8 +1105,8 @@ fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect
             ),
         ])),
         ListItem::new(Text::from(vec![
-            Spans::from(vec![Span::raw("Drop Contaminant")]),
-            Spans::from(vec![
+            Line::from(vec![Span::raw("Drop Contaminant")]),
+            Line::from(vec![
                 Span::raw("Features: "),
                 Span::styled(
                     format!("{}", app.config.output.drop_contaminant_features),
@@ -1090,18 +1121,19 @@ fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect
         Commands::Realtime {
             interface,
             ingress_only,
+            promiscuous,
         } => {
-            let mut text = Text::from(Spans::from(vec![
+            let mut text = Text::from(Line::from(vec![
                 Span::raw("Mode: "),
                 Span::styled("Realtime", Style::default().fg(Color::Yellow)),
             ]));
 
-            text.extend(vec![Spans::from(vec![
+            text.extend(vec![Line::from(vec![
                 Span::raw("Interface: "),
                 Span::styled(interface, Style::default().fg(Color::Yellow)),
             ])]);
 
-            text.extend(vec![Spans::from(vec![
+            text.extend(vec![Line::from(vec![
                 Span::raw("Ingress only: "),
                 Span::styled(
                     format!("{}", ingress_only),
@@ -1109,15 +1141,20 @@ fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect
                 ),
             ])]);
 
+            text.extend(vec![Line::from(vec![
+                Span::raw("Promiscuous: "),
+                Span::styled(format!("{promiscuous}"), Style::default().fg(Color::Yellow)),
+            ])]);
+
             ListItem::new(text)
         }
         Commands::Pcap { path } => {
-            let mut text = Text::from(Spans::from(vec![
+            let mut text = Text::from(Line::from(vec![
                 Span::raw("Mode: "),
                 Span::styled("Pcap", Style::default().fg(Color::Yellow)),
             ]));
 
-            text.extend(vec![Spans::from(vec![
+            text.extend(vec![Line::from(vec![
                 Span::raw("Path: "),
                 Span::styled(path, Style::default().fg(Color::Yellow)),
             ])]);
@@ -1140,7 +1177,7 @@ fn render_current_selections<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect
     f.render_widget(selections_list, area);
 }
 
-fn render_popups<B: Backend>(f: &mut Frame<B>, app: &App, size: Rect) {
+fn render_popups(f: &mut Frame, app: &App, size: Rect) {
     if matches!(app.focus, AppFocus::CommandArgumentInput) {
         let (input_text, title) = match &app.config.command {
             Commands::Realtime { interface, .. } => (interface.as_str(), "Enter Interface"),
@@ -1151,7 +1188,12 @@ fn render_popups<B: Backend>(f: &mut Frame<B>, app: &App, size: Rect) {
 
     if matches!(app.focus, AppFocus::OutputArgumentInput) {
         let input_text = app.config.output.export_path.as_deref().unwrap_or("");
-        render_popup_input(f, size, input_text, "Enter Output Path");
+        let title = match app.config.output.output {
+            ExportMethodType::Parquet => "Output Path (default: output.parquet)",
+            ExportMethodType::Csv => "Output Path (default: output.csv)",
+            ExportMethodType::Print => "Enter Output Path",
+        };
+        render_popup_input(f, size, input_text, title);
     }
 
     if matches!(app.focus, AppFocus::IngressOnlyInput) {
@@ -1176,9 +1218,31 @@ fn render_popups<B: Backend>(f: &mut Frame<B>, app: &App, size: Rect) {
         render_boolean_choice(f, inner_area, is_true_selected);
     }
 
+    if matches!(app.focus, AppFocus::PromiscuousInput) {
+        let is_true_selected = match &app.config.command {
+            Commands::Realtime { promiscuous, .. } => *promiscuous,
+            Commands::Pcap { .. } => false,
+        };
+
+        let popup_area = centered_rect(50, 25, size);
+        f.render_widget(Clear, popup_area);
+
+        let boolean_input_block = Block::default()
+            .title("Promiscuous mode? (taps, SPAN ports)")
+            .borders(Borders::ALL)
+            .style(Style::default().bg(Color::Black))
+            .border_style(Style::default().fg(Color::Yellow));
+
+        let inner_area = boolean_input_block.inner(popup_area);
+
+        f.render_widget(boolean_input_block, popup_area);
+
+        render_boolean_choice(f, inner_area, is_true_selected);
+    }
+
     if matches!(app.focus, AppFocus::PacketGraphInput) {
         let is_true_selected = match &app.config.output.output {
-            ExportMethodType::Csv => app.config.output.packet_graph,
+            ExportMethodType::Csv | ExportMethodType::Parquet => app.config.output.packet_graph,
             _ => false,
         };
 
@@ -1199,7 +1263,7 @@ fn render_popups<B: Backend>(f: &mut Frame<B>, app: &App, size: Rect) {
     }
 }
 
-fn render_popup_input<B: Backend>(f: &mut Frame<B>, size: Rect, input_text: &str, title: &str) {
+fn render_popup_input(f: &mut Frame, size: Rect, input_text: &str, title: &str) {
     let command_input_block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -1245,8 +1309,8 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-fn render_config_file_input<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
-    let config_file_input = Paragraph::new(app.config_file_input.as_ref())
+fn render_config_file_input(f: &mut Frame, app: &App, area: Rect) {
+    let config_file_input = Paragraph::new(app.config_file_input.as_str())
         .block(
             Block::default()
                 .title("Enter Configuration File Path or press ENTER to start clean")
@@ -1266,8 +1330,8 @@ fn render_config_file_input<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect)
     f.render_widget(config_file_input, area);
 }
 
-fn render_config_file_save<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) {
-    let config_file_save = Paragraph::new(app.config_file_input.as_ref())
+fn render_config_file_save(f: &mut Frame, app: &App, area: Rect) {
+    let config_file_save = Paragraph::new(app.config_file_input.as_str())
         .block(
             Block::default()
                 .title("Enter Configuration File Path to Save")
@@ -1285,4 +1349,36 @@ fn render_config_file_save<B: Backend>(f: &mut Frame<B>, app: &App, area: Rect) 
         .style(Style::default().fg(Color::Yellow));
 
     f.render_widget(config_file_save, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{handle_boolean_input, App, AppFocus, Config};
+    use crate::args::Commands;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+    fn press(app: &mut App, code: KeyCode) {
+        handle_boolean_input(KeyEvent::from(code), app, app.focus).unwrap();
+    }
+
+    #[test]
+    fn realtime_toggles_lead_from_ingress_only_to_promiscuous() {
+        let mut app = App::new(Config::default());
+        app.focus = AppFocus::IngressOnlyInput;
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, AppFocus::PromiscuousInput);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.focus, AppFocus::Menu);
+        assert_eq!(
+            app.config.command,
+            Commands::Realtime {
+                interface: "eth0".to_owned(),
+                ingress_only: false,
+                promiscuous: true,
+            }
+        );
+    }
 }

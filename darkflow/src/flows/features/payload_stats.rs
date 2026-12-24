@@ -1,22 +1,23 @@
+use crate::flows::row::Record;
 use crate::{flows::util::FlowExpireCause, packet_features::PacketFeatures};
 
-use super::util::{push_csv_display, FeatureStats, FlowFeature};
+use super::util::{FeatureStats, FlowFeature};
 
 #[derive(Clone)]
 pub struct PayloadLengthStats {
-    pub payload_len: FeatureStats,
-    pub fwd_payload_len: FeatureStats,
-    pub bwd_payload_len: FeatureStats,
-    pub fwd_non_zero_payload_packets: u32,
-    pub bwd_non_zero_payload_packets: u32,
+    pub payload_len: FeatureStats<u16>,
+    pub fwd_payload_len: FeatureStats<u16>,
+    pub bwd_payload_len: FeatureStats<u16>,
+    pub fwd_non_zero_payload_packets: i64,
+    pub bwd_non_zero_payload_packets: i64,
 }
 
 impl PayloadLengthStats {
     pub fn new() -> Self {
         PayloadLengthStats {
-            payload_len: FeatureStats::new(),
-            fwd_payload_len: FeatureStats::new(),
-            bwd_payload_len: FeatureStats::new(),
+            payload_len: FeatureStats::for_u16(),
+            fwd_payload_len: FeatureStats::for_u16(),
+            bwd_payload_len: FeatureStats::for_u16(),
             fwd_non_zero_payload_packets: 0,
             bwd_non_zero_payload_packets: 0,
         }
@@ -25,14 +26,14 @@ impl PayloadLengthStats {
 
 impl FlowFeature for PayloadLengthStats {
     fn update(&mut self, packet: &PacketFeatures, is_forward: bool, _last_timestamp_us: i64) {
-        self.payload_len.add_value(packet.data_length as f64);
+        self.payload_len.add_value(packet.data_length);
         if is_forward {
-            self.fwd_payload_len.add_value(packet.data_length as f64);
+            self.fwd_payload_len.add_value(packet.data_length);
             if packet.data_length > 0 {
                 self.fwd_non_zero_payload_packets += 1;
             }
         } else {
-            self.bwd_payload_len.add_value(packet.data_length as f64);
+            self.bwd_payload_len.add_value(packet.data_length);
             if packet.data_length > 0 {
                 self.bwd_non_zero_payload_packets += 1;
             }
@@ -43,25 +44,13 @@ impl FlowFeature for PayloadLengthStats {
         // No active state to close
     }
 
-    fn dump(&self) -> String {
-        format!(
-            "{},{},{},{},{},{}",
-            self.payload_len.dump_values(),
-            self.payload_len.get_std().powi(2),
-            self.fwd_payload_len.dump_values(),
-            self.bwd_payload_len.dump_values(),
-            self.fwd_non_zero_payload_packets,
-            self.bwd_non_zero_payload_packets,
-        )
-    }
-
-    fn append_to_csv(&self, output: &mut String) {
-        self.payload_len.append_csv_values(output);
-        push_csv_display(output, self.payload_len.get_std().powi(2));
-        self.fwd_payload_len.append_csv_values(output);
-        self.bwd_payload_len.append_csv_values(output);
-        push_csv_display(output, self.fwd_non_zero_payload_packets);
-        push_csv_display(output, self.bwd_non_zero_payload_packets);
+    fn write_fields(&self, output: &mut impl Record) {
+        self.payload_len.write_fields(output);
+        output.field(self.payload_len.get_std().powi(2));
+        self.fwd_payload_len.write_fields(output);
+        self.bwd_payload_len.write_fields(output);
+        output.field(self.fwd_non_zero_payload_packets);
+        output.field(self.bwd_non_zero_payload_packets);
     }
 
     fn headers() -> String {

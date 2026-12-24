@@ -1,0 +1,13 @@
+# Environment for darkflow@<interface>.service.
+# Copy to /etc/darkflow/<interface>.env; every line is optional.
+
+# Log level: error, warn, info, debug, or trace.
+RUST_LOG=info
+
+# Extra options for the realtime subcommand, for example --ingress-only.
+# Use --promiscuous on a tap, SPAN/mirror port or backbone link.
+DARKFLOW_REALTIME_ARGS=
+
+# Load the eBPF objects from this directory instead of the installed ones.
+# The unit's start checks still require the installed objects to exist.
+#DARKFLOW_EBPF_DIR=/usr/lib/darkflow

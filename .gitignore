@@ -22,6 +22,7 @@ reports/
 __pycache__
 *.pcap*
 !darkflow/tests/data/*.pcap
+!darkflow/tests/data/*.pcapng
 *.csv
 llvm.sh
 darkflow-profile.svg

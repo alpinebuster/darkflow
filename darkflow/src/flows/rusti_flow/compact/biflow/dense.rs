@@ -3,7 +3,7 @@
 //! state update the cached TCP observations. Every potential transition uses BasicFlow.
 use super::{
     ip_protocol, offsets, record_from, BasicFlow, CompactFlow, Flow, FlowExpireCause, Measurements,
-    PacketFeatures, DarkFlow, Summaries, TcpPrefix,
+    PacketFeatures, RustiFlow, Summaries, TcpPrefix,
 };
 #[cfg(feature = "variable-biflow")]
 use crate::flows::features::tcp_prefix::DEFER_WINDOWS;
@@ -167,7 +167,7 @@ impl Live {
         self.mask & Self::CLOSED != 0
     }
 
-    pub(super) fn record(&self) -> DarkFlow {
+    pub(super) fn record(&self) -> RustiFlow {
         let mut basic = self.cold.basic.clone();
         basic.last_timestamp_us = self.last();
         basic.restore_acks(self.highest, self.mask >> 2);

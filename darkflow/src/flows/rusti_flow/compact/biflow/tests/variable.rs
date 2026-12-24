@@ -7,7 +7,7 @@ pub(super) fn vary_at_every_fold_position() {
     // prefixes and all nine tail lengths. Replay a clone separately.
     for at in 0..28 {
         for (vary_header, vary_window) in [(true, false), (false, true), (true, true)] {
-            let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
             let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
             let mut seq = [u32::MAX - 1256, 250u32];
             for i in 0..55 {
@@ -97,7 +97,7 @@ fn window_tail_matches_every_projection_and_jumbo_boundary() {
     // first sample. Two projections cannot consume the active tail.
     for at in 0..=18 {
         for jumbo in 0..6 {
-            let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
             let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
             let mut seq = [u32::MAX - 500, 300];
             for i in 0..at + 15 {

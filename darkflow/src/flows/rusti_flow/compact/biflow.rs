@@ -1,9 +1,9 @@
 //! Track an ordered two-way TCP or UDP stream alongside its flow key.
 //! Restore the general form before the first unsupported packet.
-//! Serialization uses the ordinary DarkFlow schema.
+//! Serialization uses the ordinary RustiFlow schema.
 use super::{
     ip_protocol, uninterrupted, ActiveIdleStats, BasicFlow, Flow, FlowExpireCause, PacketFeatures,
-    DarkFlow,
+    RustiFlow,
 };
 use crate::flows::features::{
     biflow::{Measurements, Summaries},
@@ -79,7 +79,7 @@ impl Live {
         self.samples.folded.closed_at().is_some()
     }
 
-    fn record(&self) -> DarkFlow {
+    fn record(&self) -> RustiFlow {
         let samples = self.samples.snapshot(self.basic.first_timestamp_us);
         #[cfg(feature = "deferred-biflow")]
         let samples = samples.as_ref();
@@ -122,8 +122,8 @@ fn record_from(
     tcp: TcpSnapshot<'_>,
     samples: &Summaries,
     #[cfg(feature = "gpu-fold")] closed_at: Option<i64>,
-) -> DarkFlow {
-    let mut out = DarkFlow::from_basic(basic);
+) -> RustiFlow {
+    let mut out = RustiFlow::from_basic(basic);
     // Flow projection is infallible. A cancelled read invalidates the
     // command and its writers discard any in-progress projection.
     #[cfg(feature = "gpu-fold")]
@@ -172,7 +172,7 @@ fn record_from(
 #[derive(Clone)]
 pub(crate) enum CompactFlow {
     Active(Live),
-    Expanded(Box<DarkFlow>),
+    Expanded(Box<RustiFlow>),
 }
 
 impl CompactFlow {
@@ -184,7 +184,7 @@ impl CompactFlow {
         }
     }
 
-    fn expand(&mut self) -> &mut DarkFlow {
+    fn expand(&mut self) -> &mut RustiFlow {
         if let Self::Active(live) = self {
             *self = Self::Expanded(Box::new(live.record()));
         }
@@ -198,7 +198,7 @@ impl CompactFlow {
         if matches!(basic.protocol, ip_protocol::TCP | ip_protocol::UDP) {
             Self::Active(Live::new(basic))
         } else {
-            Self::Expanded(Box::new(DarkFlow::from_basic(basic)))
+            Self::Expanded(Box::new(RustiFlow::from_basic(basic)))
         }
     }
 
@@ -233,7 +233,7 @@ impl CompactFlow {
         self.expand().close_flow(timestamp_us, cause);
     }
 
-    pub(super) fn record(&self) -> Cow<'_, DarkFlow> {
+    pub(super) fn record(&self) -> Cow<'_, RustiFlow> {
         match self {
             Self::Active(live) => Cow::Owned(live.record()),
             Self::Expanded(flow) => Cow::Borrowed(flow),

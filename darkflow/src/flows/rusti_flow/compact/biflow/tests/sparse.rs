@@ -19,7 +19,7 @@ fn segment(at: i64, seq: u32, length: u16) -> PacketFeatures {
 fn first_gap_preserves_every_pending_tail_and_both_projections() {
     for before in 1usize..=29 {
         for fixed in [true, false] {
-            let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
             let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
             let mut seq = [u32::MAX - 63, 0];
             for i in 0..before + 18 {
@@ -72,7 +72,7 @@ fn first_gap_preserves_every_pending_tail_and_both_projections() {
 
 #[test]
 fn sparse_ranges_match_scalar_eviction_late_fills_and_expansion() {
-    let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+    let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
     let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
     let mut seed = 0x536d_4c71_u32;
     for i in 0..6500 {
@@ -105,7 +105,7 @@ fn sparse_ranges_match_scalar_eviction_late_fills_and_expansion() {
 
 #[test]
 fn commits_pending_suffix_before_multiple_wraps_and_old_retransmits() {
-    let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+    let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
     let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
     let mut end = u32::MAX - 100;
     for i in 0..140_010 {
@@ -145,7 +145,7 @@ pub(super) fn device_gap_snapshots() {
     let mut saved = Vec::new();
     for before in 9..18 {
         for exit in [Exit::Device, Exit::Jumbo, Exit::Window] {
-            let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
             let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
             let mut end = [300u32, 0];
             for i in 0..before {

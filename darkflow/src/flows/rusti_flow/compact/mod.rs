@@ -1,4 +1,4 @@
-//! Both compact layouts expose the same DarkFlow schema and expiration rules.
+//! Both compact layouts expose the same RustiFlow schema and expiration rules.
 //! Each layout owns its packet transitions and when to materialize a full record.
 #[cfg(feature = "compact-biflow")]
 mod biflow;
@@ -11,7 +11,7 @@ pub(crate) use forward::CompactFlow;
 
 use super::{
     ip_protocol, ActiveIdleStats, BasicFlow, Flow, FlowExpireCause, IpAddr, PacketFeatures, Record,
-    DarkFlow,
+    RustiFlow,
 };
 use crate::flows::features::{
     active_idle_stats::ACTIVE_IDLE_TIMEOUT_US, bulk_stats::BULK_IDLE_US,
@@ -64,11 +64,11 @@ impl Flow for CompactFlow {
     }
 
     fn get_features() -> String {
-        DarkFlow::get_features()
+        RustiFlow::get_features()
     }
 
     fn get_features_without_contamination() -> String {
-        DarkFlow::get_features_without_contamination()
+        RustiFlow::get_features_without_contamination()
     }
 
     fn get_first_timestamp_us(&self) -> i64 {
@@ -102,7 +102,7 @@ mod tests {
         )
     }
 
-    pub(super) fn assert_equivalent(reference: &DarkFlow, compact: &CompactFlow) {
+    pub(super) fn assert_equivalent(reference: &RustiFlow, compact: &CompactFlow) {
         assert_eq!(compact.dump(), reference.dump());
         assert_eq!(
             compact.dump_without_contamination(),
@@ -124,17 +124,17 @@ mod tests {
 
     #[test]
     fn both_schemas_match_darkflow() {
-        assert_eq!(CompactFlow::get_features(), DarkFlow::get_features());
+        assert_eq!(CompactFlow::get_features(), RustiFlow::get_features());
         assert_eq!(
             CompactFlow::get_features_without_contamination(),
-            DarkFlow::get_features_without_contamination()
+            RustiFlow::get_features_without_contamination()
         );
     }
 
     #[test]
     fn a_snapshot_does_not_change_live_measurements() {
         for protocol in [ip_protocol::UDP, ip_protocol::TCP, ip_protocol::ICMP] {
-            let mut reference = flow::<DarkFlow>(protocol);
+            let mut reference = flow::<RustiFlow>(protocol);
             let mut compact = flow::<CompactFlow>(protocol);
             assert_equivalent(&reference, &compact);
             let mut seq = [0u32, u32::MAX - 4];

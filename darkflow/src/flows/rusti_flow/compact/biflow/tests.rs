@@ -5,7 +5,7 @@ use super::*;
 fn exact_timestamps_near_relative_range_end() {
     for proto in [ip_protocol::UDP, ip_protocol::TCP] {
         for switch in [0, 1, 7, 4295, 4296, 4300] {
-            let mut reference = flow::<DarkFlow>(proto);
+            let mut reference = flow::<RustiFlow>(proto);
             let mut compact = flow::<CompactFlow>(proto);
             let since = 1_000_000;
             let mut elapsed = 0;
@@ -57,7 +57,7 @@ fn window_changes_and_sequence_gaps_restore_the_ack_prefix() {
     use crate::packet_features::ACK_FLAG;
     for change in 0..7 {
         for length in [1, 3, 4, 80, 170_000] {
-            let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
             let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
             let mut sequences = [u32::MAX - 1000, 0];
             for i in 0..(length + 8) {
@@ -117,7 +117,7 @@ fn window_changes_and_sequence_gaps_restore_the_ack_prefix() {
 fn activity_survives_controls_interleaved_with_tcp_data() {
     use crate::packet_features::{ACK_FLAG, FIN_FLAG, PSH_FLAG, RST_FLAG, SYN_FLAG};
     for scenario in 0..16 {
-        let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+        let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
         let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
         let mut seq = [u32::MAX - 4096, 0u32];
         for i in 0..514 {
@@ -222,7 +222,7 @@ fn the_boundary_packet_reaches_the_restored_measurements_once() {
             ..udp()
         },
     ] {
-        let mut reference = flow::<DarkFlow>(ip_protocol::UDP);
+        let mut reference = flow::<RustiFlow>(ip_protocol::UDP);
         let mut compact = flow::<CompactFlow>(ip_protocol::UDP);
         for i in 0..4 {
             let packet = PacketFeatures {
@@ -278,7 +278,7 @@ fn closing_or_expanding_at_each_batch_position_preserves_every_field() {
     // Exercise both sides of the 11-bit length limit and multiple full
     // batches before changing the layout, ending TCP, or closing a snapshot.
     for protocol in [ip_protocol::UDP, ip_protocol::TCP] {
-        let mut reference = flow::<DarkFlow>(protocol);
+        let mut reference = flow::<RustiFlow>(protocol);
         let mut compact = flow::<CompactFlow>(protocol);
         let mut timestamp_us = 1_000_000;
         let mut sequence = [u32::MAX - 60, 120];
@@ -339,7 +339,7 @@ fn closing_or_expanding_at_each_batch_position_preserves_every_field() {
 fn ack_cache_handles_regression_late_syn_and_clearance_before_fin() {
     use crate::packet_features::{ACK_FLAG, FIN_FLAG, PSH_FLAG, RST_FLAG, SYN_FLAG};
     for scenario in 0..16 {
-        let mut reference = flow::<DarkFlow>(ip_protocol::TCP);
+        let mut reference = flow::<RustiFlow>(ip_protocol::TCP);
         let mut compact = flow::<CompactFlow>(ip_protocol::TCP);
         let mut sequence = [u32::MAX - 301, u32::MAX - 92];
         for i in 0..65 {
@@ -415,7 +415,7 @@ fn cuda_ordered_folds_match_scalar_on_reuse_fallback_and_snapshots() {
             } else {
                 ip_protocol::UDP
             };
-            let mut reference = flow::<DarkFlow>(protocol);
+            let mut reference = flow::<RustiFlow>(protocol);
             let mut compact = flow::<CompactFlow>(protocol);
             let mut sequences = [u32::MAX - 239, 0];
             let mut timestamp_us = 1_000_000;

@@ -3,7 +3,7 @@
 //! Even after a reply, fixed sizes can share two directional counts.
 use super::{
     ip_protocol, uninterrupted, ActiveIdleStats, BasicFlow, Flow, FlowExpireCause, PacketFeatures,
-    DarkFlow,
+    RustiFlow,
 };
 use crate::flows::features::{
     compact_lengths::{ConstantLengths, ForwardLengths},
@@ -44,8 +44,8 @@ impl ForwardStream {
         true
     }
 
-    fn expand(&self) -> DarkFlow {
-        let mut flow = DarkFlow::from_basic(self.basic.clone());
+    fn expand(&self) -> RustiFlow {
+        let mut flow = RustiFlow::from_basic(self.basic.clone());
         self.restore(&mut flow);
         if let Some(timestamp_us) = self.closed_at {
             flow.close_features(timestamp_us, self.basic.flow_expire_cause);
@@ -53,7 +53,7 @@ impl ForwardStream {
         flow
     }
 
-    fn restore(&self, flow: &mut DarkFlow) {
+    fn restore(&self, flow: &mut RustiFlow) {
         let count = self.lengths.count();
         if count == 0 {
             return;
@@ -83,7 +83,7 @@ impl ForwardStream {
 #[repr(C)]
 pub(crate) struct FullFlow {
     lengths: Option<ConstantLengths>,
-    state: DarkFlow,
+    state: RustiFlow,
 }
 
 impl FullFlow {
@@ -153,7 +153,7 @@ impl CompactFlow {
         } else {
             Self::Full(Box::new(FullFlow {
                 lengths: Some(ConstantLengths::default()),
-                state: DarkFlow::from_basic(basic),
+                state: RustiFlow::from_basic(basic),
             }))
         }
     }
@@ -183,7 +183,7 @@ impl CompactFlow {
         full.state.close_flow(timestamp_us, cause);
     }
 
-    pub(super) fn record(&self) -> Cow<'_, DarkFlow> {
+    pub(super) fn record(&self) -> Cow<'_, RustiFlow> {
         match self {
             Self::Stream(stream) => Cow::Owned(stream.expand()),
             Self::Full(flow) if flow.lengths.is_some() => {
@@ -214,7 +214,7 @@ mod tests {
             (11, 0, false, true),
             (99, 0, false, false),
         ] {
-            let mut reference = flow::<DarkFlow>(ip_protocol::UDP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::UDP);
             let mut compact = flow::<CompactFlow>(ip_protocol::UDP);
             assert_equivalent(&reference, &compact);
             let mut t = 1_000_000;
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn compact_close_is_visible_before_projection_and_repeatable() {
         for count in [0, 1, 4, 17] {
-            let mut reference = flow::<DarkFlow>(ip_protocol::UDP);
+            let mut reference = flow::<RustiFlow>(ip_protocol::UDP);
             let mut compact = flow::<CompactFlow>(ip_protocol::UDP);
             for i in 0..count {
                 let packet = PacketFeatures {
@@ -295,7 +295,7 @@ mod tests {
         for protocol in [ip_protocol::UDP, ip_protocol::TCP] {
             let initial = (20, 380, 420);
             for changed in [initial, (24, 380, 420), (20, 0, 420), (20, 380, 1420)] {
-                let mut reference = flow::<DarkFlow>(protocol);
+                let mut reference = flow::<RustiFlow>(protocol);
                 let mut compact = flow::<CompactFlow>(protocol);
                 for i in 0..28 {
                     let fwd = i % 4 != 2;
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn other_protocols_retain_full_state() {
         for protocol in [ip_protocol::TCP, ip_protocol::ICMP, ip_protocol::ICMPV6] {
-            let mut reference = flow::<DarkFlow>(protocol);
+            let mut reference = flow::<RustiFlow>(protocol);
             let mut compact = flow::<CompactFlow>(protocol);
             assert!(matches!(compact, CompactFlow::Full(_)));
             for (i, flags) in [2, 18, 16, 24, 20].into_iter().enumerate() {

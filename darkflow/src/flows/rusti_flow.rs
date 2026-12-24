@@ -32,7 +32,7 @@ use super::{
 // active/idle summaries at the far end change only at period boundaries.
 #[repr(C)]
 #[derive(Clone)]
-pub struct DarkFlow {
+pub struct RustiFlow {
     pub basic_flow: BasicFlow,
     pub packet_len_stats: PacketLengthStats,
     pub header_len_stats: HeaderLengthStats,
@@ -48,7 +48,7 @@ pub struct DarkFlow {
     pub bulk_stats: BulkStats,
 }
 
-impl DarkFlow {
+impl RustiFlow {
     fn from_basic(basic_flow: BasicFlow) -> Self {
         let timestamp_us = basic_flow.first_timestamp_us;
         Self {
@@ -112,7 +112,7 @@ impl DarkFlow {
     }
 }
 
-impl Flow for DarkFlow {
+impl Flow for RustiFlow {
     fn new(
         flow_id: impl Into<Option<String>>,
         ipv4_source: IpAddr,

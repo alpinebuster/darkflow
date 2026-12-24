@@ -22,7 +22,12 @@ pub struct Darkflow {
 impl Darkflow {
     /// Track the entire flow but optionally retain only its feature prefix.
     /// The CLI always retains every packet; the offline cache can cap storage.
-    pub(crate) fn update_prefix(&mut self, packet: &PacketFeatures, fwd: bool, retain: bool) -> bool {
+    pub(crate) fn update_prefix(
+        &mut self,
+        packet: &PacketFeatures,
+        fwd: bool,
+        retain: bool,
+    ) -> bool {
         let last_timestamp_us = self.basic_flow.last_timestamp_us;
         let terminated = self.basic_flow.update_flow(packet, fwd);
         if retain {
@@ -183,7 +188,8 @@ mod tests {
             .map(|value| value.parse::<f64>().unwrap())
             .collect();
         let bytes = full.packet_seq.f64_le_bytes();
-        let actual: Vec<f64> = bytes.chunks_exact(8)
+        let actual: Vec<f64> = bytes
+            .chunks_exact(8)
             .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
             .collect();
         assert_eq!(actual, expected);
@@ -191,19 +197,40 @@ mod tests {
         let src = Ipv4Addr::new(192, 0, 2, 1).into();
         let dst = Ipv4Addr::new(192, 0, 2, 2).into();
         let mut prefix = Darkflow::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
-        assert!(!prefix.update_prefix(&PacketFeatures {
-            protocol: ip_protocol::TCP, timestamp_us: 100, length: 60,
-            window_size: 4096, flags: SYN_FLAG, ttl: 64, ip_flags: 2,
-            ..Default::default()
-        }, true, true));
-        assert!(prefix.update_prefix(&PacketFeatures {
-            protocol: ip_protocol::TCP, timestamp_us: 125, length: 40,
-            flags: ACK_FLAG | RST_FLAG, ..Default::default()
-        }, false, false));
+        assert!(!prefix.update_prefix(
+            &PacketFeatures {
+                protocol: ip_protocol::TCP,
+                timestamp_us: 100,
+                length: 60,
+                window_size: 4096,
+                flags: SYN_FLAG,
+                ttl: 64,
+                ip_flags: 2,
+                ..Default::default()
+            },
+            true,
+            true
+        ));
+        assert!(prefix.update_prefix(
+            &PacketFeatures {
+                protocol: ip_protocol::TCP,
+                timestamp_us: 125,
+                length: 40,
+                flags: ACK_FLAG | RST_FLAG,
+                ..Default::default()
+            },
+            false,
+            false
+        ));
         assert_eq!(prefix.basic_flow.last_timestamp_us, 125);
-        assert_eq!(prefix.basic_flow.flow_expire_cause, FlowExpireCause::TcpReset);
-        let expected_prefix: Vec<u8> = expected.chunks_exact(2)
-            .flat_map(|column| column[0].to_le_bytes()).collect();
+        assert_eq!(
+            prefix.basic_flow.flow_expire_cause,
+            FlowExpireCause::TcpReset
+        );
+        let expected_prefix: Vec<u8> = expected
+            .chunks_exact(2)
+            .flat_map(|column| column[0].to_le_bytes())
+            .collect();
         assert_eq!(prefix.packet_seq.f64_le_bytes(), expected_prefix);
     }
 

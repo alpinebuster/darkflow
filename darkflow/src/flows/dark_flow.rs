@@ -188,10 +188,9 @@ mod tests {
             .map(|value| value.parse::<f64>().unwrap())
             .collect();
         let bytes = full.packet_seq.f64_le_bytes();
-        let actual: Vec<f64> = bytes
-            .chunks_exact(8)
-            .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        let actual: Vec<f64> = chunks.iter().copied().map(f64::from_le_bytes).collect();
         assert_eq!(actual, expected);
 
         let src = Ipv4Addr::new(192, 0, 2, 1).into();
@@ -227,8 +226,10 @@ mod tests {
             prefix.basic_flow.flow_expire_cause,
             FlowExpireCause::TcpReset
         );
-        let expected_prefix: Vec<u8> = expected
-            .chunks_exact(2)
+        let (columns, remainder) = expected.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let expected_prefix: Vec<u8> = columns
+            .iter()
             .flat_map(|column| column[0].to_le_bytes())
             .collect();
         assert_eq!(prefix.packet_seq.f64_le_bytes(), expected_prefix);

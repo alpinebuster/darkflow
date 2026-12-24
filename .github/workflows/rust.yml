@@ -12,6 +12,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
     - uses: actions/checkout@v7
@@ -62,18 +64,6 @@ jobs:
     - name: Run Clippy with portable experiments and profiling
       run: cargo clippy --locked -p darkflow --all-targets --features profiling,io-uring-prefetch,experiment-deadline-index,staged-flow-lookup,deferred-biflow -- -D warnings
 
-    # Documentation is only published from main; pull requests just build it.
-    - name: Fetch gh-pages branch
-      if: github.event_name == 'push'
-      run: git fetch origin gh-pages:gh-pages
-
-    - name: Backup custom index.html
-      if: github.event_name == 'push'
-      run: |
-        git checkout gh-pages
-        mv index.html index.html.backup
-        git checkout -
-
     - name: Run tests
       run: cargo test --locked --verbose
 
@@ -101,15 +91,3 @@ jobs:
 
     - name: Generate documentation
       run: cargo doc --locked --no-deps
-
-    - name: Restore custom index.html
-      if: github.event_name == 'push'
-      run: mv index.html.backup target/doc/index.html
-
-    - name: Push docs to gh-pages
-      if: github.event_name == 'push'
-      uses: peaceiris/actions-gh-pages@v4
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        publish_dir: ./target/doc
-        publish_branch: gh-pages

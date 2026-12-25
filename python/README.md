@@ -47,7 +47,7 @@ The packet-level API preserves HyperTor-compatible filtering and does not
 impose the DarkFlow CLI's flow expiration policy.
 
 
-## Native flow-level API (FLOW_API_VERSION = 7)
+## Native flow-level API (FLOW_API_VERSION = 9)
 
 ```python
 import numpy as np
@@ -121,7 +121,7 @@ repartition flows. Frame membership comes from the recorded native ordinals.
 
 Rebuild the binding after changing shared Rust sources. `API_VERSION=1` and
 `PcapReader` remain compatible with the existing packet-level integration;
-`FLOW_API_VERSION=7` gates the new API independently.
+`FLOW_API_VERSION=9` gates the new API independently.
 
 Flow API v2 separates TCP generations before assigning a new SYN to the active
 flow: a bare SYN with a different initial sequence number/direction (or after a
@@ -141,3 +141,21 @@ cannot create a new sample after export. A first-seen tuple may start
 midstream; FIN/RST, idle expiry and active expiry all use this admission guard.
 UDP can reopen after an actual idle gap, including time since discarded
 packets. The general CLI retains its original timeout-window behavior.
+
+### Extreme timestamp quarantine (flow API 9)
+
+The offline reader decodes at most the first 4096 records into bounded scalar
+feature storage and uses their packet-weighted median UTC day as the reference.
+It drains this prefix in record order and continues the same capture reader;
+no reopening or second decoding pass is needed. Records more than 180 UTC days
+from the reference are outliers. At EOF the full date histogram must have a
+strict majority in its own median window, and the normal/outlier classification
+of every observed day must agree with the prefix reference. Otherwise reading
+fails without returning done=true; provisional batches must not be published. Their original time never advances the capture clock. Flow
+membership is resolved in capture order using a trusted surrogate time;
+the entire associated flow instance is invalid. Batch outputs are provisional:
+after `done=true`, exclude every ID in `reader.timestamp_quarantined_flow_ids`,
+including IDs exported in earlier batches. `timestamp_outlier_packet_count`
+counts all outlier records, including nontransport records. The capture
+statistics count all records, while their first/last times exclude outliers.
+HyperTor applies this quarantine before publishing its raw cache.

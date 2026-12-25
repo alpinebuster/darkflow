@@ -504,14 +504,14 @@ impl Expiry {
             return (true, self.flow_expire_cause);
         }
 
-        if (timestamp_us.saturating_sub(self.first_timestamp_us).max(0) / MICROS_PER_SECOND) as u64
-            > active_timeout
+        if timestamp_us.saturating_sub(self.first_timestamp_us).max(0) as u128
+            > u128::from(active_timeout) * MICROS_PER_SECOND as u128
         {
             return (true, FlowExpireCause::ActiveTimeout);
         }
 
-        if (timestamp_us.saturating_sub(self.last_timestamp_us).max(0) / MICROS_PER_SECOND) as u64
-            > idle_timeout
+        if timestamp_us.saturating_sub(self.last_timestamp_us).max(0) as u128
+            > u128::from(idle_timeout) * MICROS_PER_SECOND as u128
         {
             return (true, FlowExpireCause::IdleTimeout);
         }
@@ -525,13 +525,13 @@ impl Expiry {
         active_timeout: u64,
         idle_timeout: u64,
     ) -> Option<i64> {
-        // `is_expired` uses whole seconds and a strict comparison. A delay
+        // `is_expired` uses microseconds and a strict comparison. A delay
         // larger than i64::MAX is unreachable even with saturating elapsed time.
         fn deadline(timestamp_us: i64, timeout: u64) -> Option<i64> {
             let delay_us = i64::try_from(timeout)
                 .ok()?
-                .checked_add(1)?
-                .checked_mul(MICROS_PER_SECOND)?;
+                .checked_mul(MICROS_PER_SECOND)?
+                .checked_add(1)?;
             timestamp_us.checked_add(delay_us)
         }
 

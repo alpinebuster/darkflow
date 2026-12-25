@@ -134,7 +134,7 @@ mod tests {
     async fn sweep_resumes_after_backpressure_and_retains_live_flows() {
         let (tx, mut rx) = mpsc::channel::<BasicFlow>(1);
         let mut table = FlowTable::new(4, 1, None, tx, 60);
-        for (port, time) in [(1, 0), (2, 2_000_000), (3, 3_000_001), (4, 3_000_000)] {
+        for (port, time) in [(1, 0), (2, 2_000_000), (3, 4_000_000), (4, 3_999_999)] {
             table
                 .process_packet(&PacketFeatures {
                     source_port: port,
@@ -481,7 +481,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel::<T>(2);
             let mut table = FlowTable::new(1, 60, None, tx, 60);
             let earlier = arrival - 20_000;
-            let deadline = earlier + 2_000_000;
+            let deadline = earlier + 1_000_001;
             for timestamp_us in [arrival, earlier] {
                 let packet = PacketFeatures {
                     protocol: common::ip_protocol::UDP,
@@ -512,8 +512,7 @@ mod tests {
             assert!(rx.try_recv().is_err());
         }
 
-        // First move from second 12 to 11. Then start with both deadlines
-        // beyond i64::MAX and make just the active deadline reachable.
+        // Exercise ordinary and near-i64::MAX capture timestamps.
         for arrival in [10_010_000, i64::MAX - 1_990_000] {
             check::<BasicFlow>(arrival).await;
             check::<RustiFlow>(arrival).await;
@@ -529,29 +528,29 @@ mod tests {
 
         // Refresh one flow shortly before its initial idle deadline. A
         // reordered packet and sweep must preserve the last observed time.
-        for timestamp_us in [250_000, 3_150_000] {
+        for timestamp_us in [250_000, 2_150_000] {
             table
                 .process_packet_without_expiration_scan(&build_packet(timestamp_us))
                 .await;
         }
-        table.export_expired_flows(3_250_000).await;
+        table.export_expired_flows(2_250_000).await;
         table
             .process_packet_without_expiration_scan(&build_packet(2_000_000))
             .await;
         table.export_expired_flows(2_500_000).await;
-        table.export_expired_flows(6_149_999).await;
+        table.export_expired_flows(4_150_000).await;
         assert!(rx.try_recv().is_err());
 
-        table.export_expired_flows(6_150_000).await;
+        table.export_expired_flows(4_150_001).await;
         let expired = rx.try_recv().unwrap();
         assert_eq!(
             (expired.last_timestamp_us, expired.flow_expire_cause),
-            (3_150_000, FlowExpireCause::IdleTimeout)
+            (2_150_000, FlowExpireCause::IdleTimeout)
         );
 
         // A quiet replacement is eligible for both timeouts after a jump.
         table
-            .process_packet_without_expiration_scan(&build_packet(6_150_000))
+            .process_packet_without_expiration_scan(&build_packet(4_150_001))
             .await;
         table.export_expired_flows(25_000_000).await;
         assert_eq!(

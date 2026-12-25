@@ -22,6 +22,7 @@ pub struct Darkflow {
     // Same direction + ISN is a retransmission, not another flow instance.
     initial_syn: Option<(bool, u32)>,
     seen_packet: bool,
+    responder_syn: Option<(bool, u32)>,
 }
 
 impl Darkflow {
@@ -46,6 +47,9 @@ impl Darkflow {
                 self.initial_syn = Some((!fwd, packet.sequence_number_ack.wrapping_sub(1)));
             }
         }
+        if syn_ack(packet) {
+            self.responder_syn = Some((fwd, packet.sequence_number));
+        }
         let last_timestamp_us = self.basic_flow.last_timestamp_us;
         let terminated = self.basic_flow.update_flow(packet, fwd);
         if retain {
@@ -57,6 +61,10 @@ impl Darkflow {
 
 fn bare_syn(packet: &PacketFeatures) -> bool {
     packet.protocol == ip_protocol::TCP && packet.has_flag(SYN_FLAG) && !packet.has_flag(ACK_FLAG)
+}
+
+fn syn_ack(packet: &PacketFeatures) -> bool {
+    packet.protocol == ip_protocol::TCP && packet.has_flag(SYN_FLAG) && packet.has_flag(ACK_FLAG)
 }
 
 impl Flow for Darkflow {
@@ -83,6 +91,7 @@ impl Flow for Darkflow {
             packet_seq: PacketSequence::new(),
             initial_syn: None,
             seen_packet: false,
+            responder_syn: None,
         }
     }
 
@@ -91,9 +100,22 @@ impl Flow for Darkflow {
     }
 
     fn starts_new_instance(&self, packet: &PacketFeatures, fwd: bool) -> bool {
-        self.seen_packet
-            && bare_syn(packet)
-            && self.initial_syn != Some((fwd, packet.sequence_number))
+        if !self.seen_packet {
+            return false;
+        }
+        if bare_syn(packet) {
+            return self.initial_syn != Some((fwd, packet.sequence_number));
+        }
+        if syn_ack(packet) {
+            // A capture may miss the next initiating SYN. Its SYN-ACK still
+            // exposes the initiator ISN and the responder ISN. Same pair is
+            // a retransmission; a different pair marks tuple reuse.
+            return self.initial_syn != Some((!fwd, packet.sequence_number_ack.wrapping_sub(1)))
+                || self
+                    .responder_syn
+                    .is_some_and(|old| old != (fwd, packet.sequence_number));
+        }
+        false
     }
 
     fn close_flow(&mut self, timestamp_us: i64, cause: FlowExpireCause) {
@@ -242,6 +264,24 @@ mod tests {
             ..Default::default()
         };
         assert!(!flow.starts_new_instance(&syn_ack, false));
+        flow.update_prefix(&syn_ack, false, false);
+        assert!(!flow.starts_new_instance(&syn_ack, false));
+        let changed_ack = PacketFeatures {
+            protocol: ip_protocol::TCP,
+            flags: SYN_FLAG | ACK_FLAG,
+            sequence_number: 3000,
+            sequence_number_ack: 2001,
+            ..Default::default()
+        };
+        assert!(flow.starts_new_instance(&changed_ack, false));
+        let changed_responder = PacketFeatures {
+            protocol: ip_protocol::TCP,
+            flags: SYN_FLAG | ACK_FLAG,
+            sequence_number: 4000,
+            sequence_number_ack: 1001,
+            ..Default::default()
+        };
+        assert!(flow.starts_new_instance(&changed_responder, false));
         let mut reordered =
             Darkflow::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
         reordered.update_prefix(&syn_ack, false, false);

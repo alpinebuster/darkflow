@@ -91,11 +91,11 @@ mod tests {
             (false, FlowExpireCause::None)
         );
         assert_eq!(
-            flow.is_expired(71_000_000, 120, 60),
+            flow.is_expired(70_000_001, 120, 60),
             (true, FlowExpireCause::IdleTimeout)
         );
         assert_eq!(
-            flow.is_expired(126_000_000, 120, 600),
+            flow.is_expired(125_000_001, 120, 600),
             (true, FlowExpireCause::ActiveTimeout)
         );
     }
@@ -114,7 +114,7 @@ mod tests {
         );
         flow.last_timestamp_us = i64::MAX - 999_999;
 
-        let deadline = i64::MIN + 1_000_000;
+        let deadline = i64::MIN + 1;
         assert_eq!(flow.expiration_deadline_us(0, 0), Some(deadline));
         assert!(!flow.is_expired(deadline - 1, 0, 0).0);
         assert_eq!(
@@ -122,9 +122,17 @@ mod tests {
             (true, FlowExpireCause::ActiveTimeout)
         );
 
-        let unreachable = (i64::MAX / 1_000_000) as u64;
-        assert_eq!(flow.expiration_deadline_us(unreachable, 0), None);
-        assert!(!flow.is_expired(i64::MAX, unreachable, 0).0);
+        let unreachable = (i64::MAX / 1_000_000) as u64 + 1;
+        assert_eq!(flow.expiration_deadline_us(unreachable, u64::MAX), None);
+        assert!(!flow.is_expired(i64::MAX, unreachable, u64::MAX).0);
+        assert_eq!(
+            flow.expiration_deadline_us(unreachable, 0),
+            Some(i64::MAX - 999_998)
+        );
+        assert_eq!(
+            flow.is_expired(i64::MAX, unreachable, 0),
+            (true, FlowExpireCause::IdleTimeout)
+        );
         assert_eq!(flow.expiration_deadline_us(u64::MAX, u64::MAX), None);
     }
 

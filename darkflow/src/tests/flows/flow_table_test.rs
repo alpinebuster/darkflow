@@ -14,6 +14,7 @@ mod tests {
         flows::{
             basic_flow::{BasicFlow, TcpCloseStyle},
             cidds_flow::CiddsFlow,
+            dark_flow::Darkflow,
             flow::Flow,
             rusti_flow::RustiFlow,
             util::FlowExpireCause,
@@ -167,6 +168,35 @@ mod tests {
                 (4, FlowExpireCause::IdleTimeout),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn darkflow_exports_each_reused_tuple_generation_once() {
+        let (tx, mut rx) = mpsc::channel::<Darkflow>(8);
+        let mut table = FlowTable::new(3600, 240, None, tx, 60);
+        for (i, (flags, isn)) in [(SYN_FLAG, 100), (SYN_FLAG, 100), (0, 101),
+                                  (SYN_FLAG, 900), (0, 901), (0, 902)]
+            .into_iter().enumerate()
+        {
+            table.process_packet(&PacketFeatures {
+                flags,
+                sequence_number: isn,
+                ..build_packet((i as i64 + 1) * 1_000_000)
+            }).await;
+        }
+        table.export_all_flows(6_000_000).await;
+        let old = rx.try_recv().unwrap();
+        let new = rx.try_recv().unwrap();
+        assert_eq!(old.basic_flow.flow_expire_cause, FlowExpireCause::TcpRestart);
+        assert_eq!(new.basic_flow.flow_expire_cause, FlowExpireCause::ExporterShutdown);
+        assert_eq!((old.basic_flow.first_timestamp_us, old.basic_flow.last_timestamp_us),
+                   (1_000_000, 3_000_000));
+        assert_eq!((new.basic_flow.first_timestamp_us, new.basic_flow.last_timestamp_us),
+                   (4_000_000, 6_000_000));
+        // Three packets per generation; retransmission did not create a third flow.
+        assert_eq!(old.packet_seq.f64_le_bytes().len(), 15 * 3 * 8);
+        assert_eq!(new.packet_seq.f64_le_bytes().len(), 15 * 3 * 8);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

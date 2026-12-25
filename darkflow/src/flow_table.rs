@@ -337,7 +337,16 @@ where
                     self.idle_timeout,
                 );
 
-                if is_expired {
+                // A new SYN belongs only to the new generation, even when
+                // the five-tuple is reused before the previous flow expires.
+                let is_forward = entry.forward_orientation == lookup.orientation;
+                let restart = !is_expired && entry.flow.starts_new_instance(packet, is_forward);
+                if is_expired || restart {
+                    let cause = if restart {
+                        FlowExpireCause::TcpRestart
+                    } else {
+                        cause
+                    };
                     #[cfg(feature = "staged-flow-lookup")]
                     let mut expired = occupied.remove().0;
                     #[cfg(not(feature = "staged-flow-lookup"))]
@@ -350,7 +359,6 @@ where
                     return consumed;
                 }
 
-                let is_forward = entry.forward_orientation == lookup.orientation;
                 #[cfg(feature = "experiment-deadline-index")]
                 let earlier_start = packet.timestamp_us < entry.flow.get_first_timestamp_us();
                 let update =

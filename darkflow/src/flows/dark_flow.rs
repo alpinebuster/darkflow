@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
-use crate::packet_features::PacketFeatures;
+use crate::packet_features::{PacketFeatures, ACK_FLAG, SYN_FLAG};
+use common::ip_protocol;
 
 use super::{
     basic_flow::BasicFlow,
@@ -17,6 +18,10 @@ pub struct Darkflow {
     pub basic_flow: BasicFlow,
     /// The additional features.
     pub packet_seq: PacketSequence,
+    // Record the initiating SYN, independently of the retained feature prefix.
+    // Same direction + ISN is a retransmission, not another flow instance.
+    initial_syn: Option<(bool, u32)>,
+    seen_packet: bool,
 }
 
 impl Darkflow {
@@ -28,6 +33,18 @@ impl Darkflow {
         fwd: bool,
         retain: bool,
     ) -> bool {
+        if !self.seen_packet {
+            self.seen_packet = true;
+            if bare_syn(packet) {
+                self.initial_syn = Some((fwd, packet.sequence_number));
+            } else if packet.protocol == ip_protocol::TCP
+                && packet.has_flag(SYN_FLAG) && packet.has_flag(ACK_FLAG)
+            {
+                // Capture order can put the first SYN-ACK before its SYN.
+                // The acknowledgement still identifies the initiating ISN.
+                self.initial_syn = Some((!fwd, packet.sequence_number_ack.wrapping_sub(1)));
+            }
+        }
         let last_timestamp_us = self.basic_flow.last_timestamp_us;
         let terminated = self.basic_flow.update_flow(packet, fwd);
         if retain {
@@ -35,6 +52,10 @@ impl Darkflow {
         }
         terminated
     }
+}
+
+fn bare_syn(packet: &PacketFeatures) -> bool {
+    packet.protocol == ip_protocol::TCP && packet.has_flag(SYN_FLAG) && !packet.has_flag(ACK_FLAG)
 }
 
 impl Flow for Darkflow {
@@ -59,11 +80,19 @@ impl Flow for Darkflow {
             ),
             // The initialization of the additional features.
             packet_seq: PacketSequence::new(),
+            initial_syn: None,
+            seen_packet: false,
         }
     }
 
     fn update_flow(&mut self, packet: &PacketFeatures, fwd: bool) -> bool {
         self.update_prefix(packet, fwd, true)
+    }
+
+    fn starts_new_instance(&self, packet: &PacketFeatures, fwd: bool) -> bool {
+        self.seen_packet
+            && bare_syn(packet)
+            && self.initial_syn != Some((fwd, packet.sequence_number))
     }
 
     fn close_flow(&mut self, timestamp_us: i64, cause: FlowExpireCause) {
@@ -177,6 +206,45 @@ mod tests {
         };
         assert!(flow.update_flow(&reset, false));
         flow
+    }
+
+    #[test]
+    fn distinguishes_tcp_generations_and_retransmitted_or_reordered_syn() {
+        let src = Ipv4Addr::new(192, 0, 2, 1).into();
+        let dst = Ipv4Addr::new(192, 0, 2, 2).into();
+        let mut flow = Darkflow::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
+        let syn = PacketFeatures {
+            protocol: ip_protocol::TCP,
+            timestamp_us: 100,
+            flags: SYN_FLAG,
+            sequence_number: 1000,
+            ..Default::default()
+        };
+        assert!(!flow.starts_new_instance(&syn, true));
+        flow.update_prefix(&syn, true, false);
+        assert!(!flow.starts_new_instance(&syn, true));
+        assert!(flow.starts_new_instance(&syn, false));
+        let other_syn = PacketFeatures {
+            protocol: ip_protocol::TCP,
+            timestamp_us: 100,
+            flags: SYN_FLAG,
+            sequence_number: 2000,
+            ..Default::default()
+        };
+        assert!(flow.starts_new_instance(&other_syn, true));
+        let syn_ack = PacketFeatures {
+            flags: SYN_FLAG | ACK_FLAG,
+            sequence_number: 3000,
+            sequence_number_ack: 1001,
+            protocol: ip_protocol::TCP,
+            timestamp_us: 100,
+            ..Default::default()
+        };
+        assert!(!flow.starts_new_instance(&syn_ack, false));
+        let mut reordered = Darkflow::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
+        reordered.update_prefix(&syn_ack, false, false);
+        assert!(!reordered.starts_new_instance(&syn, true));
+        assert!(reordered.starts_new_instance(&other_syn, true));
     }
 
     #[test]

@@ -43,6 +43,9 @@ impl Flow for NativeFlow {
         if self.ordinals.len() < ctx.limit.max(5) { self.ordinals.push(ctx.ordinal); }
         self.flow.update_prefix(packet, fwd, retain)
     }
+    fn starts_new_instance(&self, packet: &PacketFeatures, fwd: bool) -> bool {
+        self.flow.starts_new_instance(packet, fwd)
+    }
     fn close_flow(&mut self, timestamp: i64, cause: FlowExpireCause) { self.flow.close_flow(timestamp, cause); }
     fn write_fields(&self, out: &mut impl Record) { self.flow.write_fields(out); }
     fn write_clean_fields(&self, out: &mut impl Record) { self.flow.write_clean_fields(out); }

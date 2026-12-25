@@ -148,6 +148,7 @@ fn is_localish_scope(scope: IpScope) -> bool {
 pub enum FlowExpireCause {
     TcpTermination,
     TcpReset,
+    TcpRestart,
     ActiveTimeout,
     IdleTimeout,
     ExporterShutdown,
@@ -163,6 +164,7 @@ impl FlowExpireCause {
             Self::IdleTimeout => "Idle Timeout",
             Self::TcpTermination => "TCP Normal Termination",
             Self::TcpReset => "TCP Reset",
+            Self::TcpRestart => "TCP New SYN",
             Self::ExporterShutdown => "Exporter Shutdown",
         }
     }

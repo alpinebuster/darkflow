@@ -47,7 +47,7 @@ The packet-level API preserves HyperTor-compatible filtering and does not
 impose the DarkFlow CLI's flow expiration policy.
 
 
-## Native flow-level API (FLOW_API_VERSION = 1)
+## Native flow-level API (FLOW_API_VERSION = 2)
 
 ```python
 import numpy as np
@@ -112,4 +112,12 @@ repartition flows. Frame membership comes from the recorded native ordinals.
 
 Rebuild the binding after changing shared Rust sources. `API_VERSION=1` and
 `PcapReader` remain compatible with the existing packet-level integration;
-`FLOW_API_VERSION=1` gates the new API independently.
+`FLOW_API_VERSION=2` gates the new API independently.
+
+Flow API v2 separates TCP generations before assigning a new SYN to the active
+flow: a bare SYN with a different initial sequence number/direction (or after a
+midstream start) exports the old flow as `TCP New SYN`; a same-direction SYN
+with the original ISN is retained as a retransmission. If the first packet is
+a SYN-ACK, its ACK number also allows matching a reordered initiating SYN. The new instance has
+its own first capture-record ordinal. Each reader owns a fresh FlowTable.
+Timeout, FIN/RST completion, packet prefix and frame replay are unchanged.

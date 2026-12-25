@@ -68,6 +68,12 @@ pub trait Flow: Send + Sync + 'static + Clone {
     /// before returning true. BasicFlow determines the termination cause.
     fn update_flow(&mut self, packet: &PacketFeatures, fwd: bool) -> bool;
 
+    /// Whether this packet starts a new instance of an occupied biflow key.
+    /// Only flow types that explicitly support TCP connection generations opt in.
+    fn starts_new_instance(&self, _packet: &PacketFeatures, _fwd: bool) -> bool {
+        false
+    }
+
     /// Closes the flow and performs final calculations.
     ///
     /// The table calls this for timeouts, early snapshots and exporter

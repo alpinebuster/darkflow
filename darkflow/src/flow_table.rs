@@ -682,6 +682,12 @@ where
         expired
     }
 
+    /// Number of live flow generations, independent of exported snapshots.
+    #[allow(dead_code, reason = "Used by the offline Python binding")]
+    pub(crate) fn active_flow_count(&self) -> usize {
+        self.flow_map.len()
+    }
+
     fn entries(&self) -> impl Iterator<Item = (FlowKey, &FlowEntry<T>)> {
         #[cfg(feature = "staged-flow-lookup")]
         {

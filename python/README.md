@@ -47,14 +47,14 @@ The packet-level API preserves HyperTor-compatible filtering and does not
 impose the DarkFlow CLI's flow expiration policy.
 
 
-## Native flow-level API (FLOW_API_VERSION = 3)
+## Native flow-level API (FLOW_API_VERSION = 4)
 
 ```python
 import numpy as np
 import darkflow_native as df
 
-reader = df.FlowReader("capture.pcap", active_timeout=3600,
-                       idle_timeout=120, expiration_check_interval=60,
+reader = df.FlowReader("capture.pcap", active_timeout=120,
+                       idle_timeout=60, expiration_check_interval=5,
                        include_udp=True, packet_limit=None)
 done = False
 while not done:
@@ -112,7 +112,7 @@ repartition flows. Frame membership comes from the recorded native ordinals.
 
 Rebuild the binding after changing shared Rust sources. `API_VERSION=1` and
 `PcapReader` remain compatible with the existing packet-level integration;
-`FLOW_API_VERSION=3` gates the new API independently.
+`FLOW_API_VERSION=4` gates the new API independently.
 
 Flow API v2 separates TCP generations before assigning a new SYN to the active
 flow: a bare SYN with a different initial sequence number/direction (or after a
@@ -121,3 +121,5 @@ with the original ISN is retained as a retransmission. If the first packet is
 a SYN-ACK, its ACK number also allows matching a reordered initiating SYN. The new instance has
 its own first capture-record ordinal. Each reader owns a fresh FlowTable.
 Timeout, FIN/RST completion, packet prefix and frame replay are unchanged.
+
+Flow API v4 uses bounded offline experiment defaults (active 120s, idle 60s, sweep 5s). The CLI defaults are unchanged. Sweeps and EOF use the greatest observed capture timestamp; raw packet timestamps and native sequence features are unchanged. `pending_flow_counts` exposes active and queued finalized flow counts for progress diagnostics.

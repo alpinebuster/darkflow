@@ -140,12 +140,13 @@ impl FlowState {
                 budget -= 1;
                 let ordinal = self.stats.observe(timestamp_ns(&captured)?);
                 let ts = captured.timestamp_us;
-                self.last_timestamp = Some(ts);
+                let clock = self.last_timestamp.map_or(ts, |old| old.max(ts));
+                self.last_timestamp = Some(clock);
                 // Sweep on the capture clock, including nontransport packets,
                 // before decoding, just like CLI pcap::dispatch_packets.
-                if self.next_check.is_none_or(|next| ts >= next) {
-                    self.table.export_expired_flows(ts).await;
-                    self.next_check = Some(ts.saturating_add(self.interval_us));
+                if self.next_check.is_none_or(|next| clock >= next) {
+                    self.table.export_expired_flows(clock).await;
+                    self.next_check = Some(clock.saturating_add(self.interval_us));
                 }
                 if let Some((features, header)) = decode_native(&captured, self.include_udp)? {
                     self.stats.accepted += 1;
@@ -176,7 +177,7 @@ fn py_error(error: anyhow::Error) -> PyErr { PyRuntimeError::new_err(format!("{e
 #[pymethods]
 impl FlowReader {
     #[new]
-    #[pyo3(signature = (path, active_timeout=3600, idle_timeout=120, expiration_check_interval=60, include_udp=true, packet_limit=None))]
+    #[pyo3(signature = (path, active_timeout=120, idle_timeout=60, expiration_check_interval=5, include_udp=true, packet_limit=None))]
     fn new(path: &str, active_timeout: u64, idle_timeout: u64, expiration_check_interval: u64,
         include_udp: bool, packet_limit: Option<usize>) -> PyResult<Self> {
         if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
@@ -201,6 +202,14 @@ impl FlowReader {
         let state = self.state.lock()
             .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
         Ok(state.reader.truncated_tail_offset())
+    }
+
+    /// (Active table entries, finalized entries waiting for the next batch).
+    /// The counts are capture-local, not cumulative, and never used to cut flows.
+    #[getter]
+    fn pending_flow_counts(&self) -> PyResult<(usize, usize)> {
+        let state = self.state.lock().map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
+        Ok((state.table.active_flow_count(), state.receiver.len()))
     }
 
     /// Return (flows, cumulative capture statistics, done). An empty batch is

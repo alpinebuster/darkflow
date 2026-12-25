@@ -226,7 +226,7 @@ fn darkflow_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("API_VERSION", API_VERSION)?;
     m.add("FEATURE_NAMES", FEATURE_NAMES.to_vec())?;
     m.add_class::<PcapReader>()?;
-    m.add("FLOW_API_VERSION", 6)?;
+    m.add("FLOW_API_VERSION", 7)?;
     m.add_class::<native_flow::FlowReader>()?;
     m.add_class::<native_flow::FrameReader>()?;
     Ok(())

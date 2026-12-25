@@ -54,6 +54,10 @@ impl Flow for NativeFlow {
     fn get_features() -> String { Darkflow::get_features() }
     fn get_features_without_contamination() -> String { Darkflow::get_features_without_contamination() }
     fn is_expired(&self, timestamp: i64, active: u64, idle: u64) -> (bool, FlowExpireCause) {
+        // CICFlowMeter activity gaps do not terminate TCP connections.
+        // Keep collecting the original prefix through a gap, bounded by
+        // active timeout and normal TCP termination. UDP still uses idle.
+        let idle = if self.flow.basic_flow.protocol == ip_protocol::TCP { u64::MAX } else { idle };
         self.flow.is_expired(timestamp, active, idle)
     }
 }

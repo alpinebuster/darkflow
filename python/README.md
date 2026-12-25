@@ -47,7 +47,7 @@ The packet-level API preserves HyperTor-compatible filtering and does not
 impose the DarkFlow CLI's flow expiration policy.
 
 
-## Native flow-level API (FLOW_API_VERSION = 6)
+## Native flow-level API (FLOW_API_VERSION = 7)
 
 ```python
 import numpy as np
@@ -96,16 +96,22 @@ and one thread, not the CLI's parallel sharded export ordering.
   The decoded transport total is the sum of the two.
 
 Timeouts are unsigned whole seconds with the CLI's strict `>` rule; zero is
-not a disabled timeout. The binding uses strict, linktype-aware PCAP/PCAPNG
+not a disabled active/UDP idle timeout. In the offline FlowReader, TCP is not
+retired merely because of a 5-second activity gap: it retains its original
+connection prefix until active timeout, normal termination, a distinguishable
+new handshake, or EOF. `idle_timeout` controls UDP session boundaries only.
+After active expiry or TCP termination, old TCP continuation packets are
+ignored until a new handshake is observed. These admission/expiry policies
+are binding-specific; the standalone CLI is unchanged. The binding uses strict, linktype-aware PCAP/PCAPNG
 reading, including per-interface snaplen, unlike the CLI's more permissive
 frame/snaplen heuristics. Like the CLI, FlowReader discards a parser-classified
 incomplete final record after the existing record checks, then exports all
 remaining flows. After `done=True`, `reader.truncated_tail_offset` is the byte
 offset of that discarded record, or `None` for a normal EOF. The statistics
 and ordinals count complete records only. Other parsing errors still raise
-`RuntimeError`; PcapReader and FrameReader keep strict EOF handling. Compare TCP/UDP-only ordinary captures with the same
-parameters for sequence parity; output ordering and unusual encapsulations
-may differ. Expiration sweeps may queue multiple finalized flows; the batch
+`RuntimeError`; PcapReader and FrameReader keep strict EOF handling. Compare sequences for captures with matching membership; CLI and binding
+flow counts can differ because of the offline TCP policy. Output ordering and
+unusual encapsulations may also differ. Expiration sweeps may queue multiple finalized flows; the batch
 limit bounds Python output, not the number of simultaneously live flows.
 
 For native-byte replay, `FrameReader(path).read_selected([ordinal, ...])`
@@ -115,7 +121,7 @@ repartition flows. Frame membership comes from the recorded native ordinals.
 
 Rebuild the binding after changing shared Rust sources. `API_VERSION=1` and
 `PcapReader` remain compatible with the existing packet-level integration;
-`FLOW_API_VERSION=6` gates the new API independently.
+`FLOW_API_VERSION=7` gates the new API independently.
 
 Flow API v2 separates TCP generations before assigning a new SYN to the active
 flow: a bare SYN with a different initial sequence number/direction (or after a

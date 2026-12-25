@@ -92,8 +92,12 @@ and one thread, not the CLI's parallel sharded export ordering.
   None if empty. `done` indicates EOF **and** all exported flows drained.
   An empty batch with `done=False` means reading is still in progress.
 
-Timeouts are unsigned whole seconds with the CLI's strict `>` rule; zero is
-not a disabled timeout. The binding uses strict, linktype-aware PCAP/PCAPNG
+Timeouts apply to TCP and UDP and use the CLI's strict whole-second `>`
+rule (e.g. idle=5 expires at 6 seconds); zero is not a disabled timeout. A
+new SYN does not split a live tuple. After expiry, TCP reset, or acknowledged
+FINs, the next packet of that tuple can create a new flow without a SYN.
+This ABI uses the capture timestamps directly and does not provide a
+timestamp-quarantine API. The binding uses strict, linktype-aware PCAP/PCAPNG
 reading, including per-interface snaplen, unlike the CLI's more permissive
 frame/snaplen heuristics. Like the CLI, FlowReader discards a parser-classified
 incomplete final record after the existing record checks, then exports all

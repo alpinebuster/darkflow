@@ -366,6 +366,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_syn_reuses_tuple_and_any_packet_reopens_after_expiry_or_reset() {
+        let (tx, mut rx) = mpsc::channel::<BasicFlow>(8);
+        let mut table = FlowTable::new(100, 1, None, tx, 5);
+        let ack = crate::packet_features::ACK_FLAG;
+        let packets = [
+            (0, SYN_FLAG, 10),
+            (500_000, SYN_FLAG, 20), // Different ISN does not split a live flow.
+            (2_499_999, ack, 21),    // Whole elapsed seconds is still 1.
+            (4_499_999, ack, 22),    // Exactly 2 seconds: idle expiry, then reopen.
+            (4_500_000, RST_FLAG, 23),
+            (4_500_001, ack, 24), // No SYN required after reset.
+        ];
+        for (timestamp_us, flags, sequence_number) in packets {
+            table
+                .process_packet(&PacketFeatures {
+                    flags,
+                    sequence_number,
+                    ..build_packet(timestamp_us)
+                })
+                .await;
+        }
+        table.export_all_flows(4_500_001).await;
+        let mut actual = Vec::new();
+        while let Ok(flow) = rx.try_recv() {
+            actual.push((
+                flow.first_timestamp_us,
+                flow.last_timestamp_us,
+                flow.flow_expire_cause,
+            ));
+        }
+        assert_eq!(
+            actual,
+            [
+                (0, 2_499_999, FlowExpireCause::IdleTimeout),
+                (4_499_999, 4_500_000, FlowExpireCause::TcpReset),
+                (4_500_001, 4_500_001, FlowExpireCause::ExporterShutdown),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn repeated_tuple_resets_orientation_snapshot_grid_and_deadlines() {
         let (tx, mut rx) = mpsc::channel::<RustiFlow>(8);
         let mut table = FlowTable::new(2, 60, NonZeroU64::new(1), tx, 60);

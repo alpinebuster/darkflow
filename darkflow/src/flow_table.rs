@@ -197,7 +197,9 @@ where
     /// a known connection's tail. Live entries are still updated normally.
     #[allow(dead_code, reason = "Used by the offline Python binding")]
     pub(crate) async fn process_packet_with_admission(
-        &mut self, packet: &PacketFeatures, allow_new: bool,
+        &mut self,
+        packet: &PacketFeatures,
+        allow_new: bool,
     ) -> bool {
         let lookup = self.packet_lookup(packet);
         self.apply_lookup(packet, lookup, [], allow_new).await != 0

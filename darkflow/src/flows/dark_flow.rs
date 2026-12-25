@@ -54,7 +54,10 @@ impl TcpHandshake {
             let matches = self.initiator.is_some_and(|(direction, seq)| {
                 direction != fwd && acked.wrapping_sub(seq) <= self.syn_payload
             });
-            return !matches || self.responder.is_some_and(|old| old != (fwd, packet.sequence_number));
+            return !matches
+                || self
+                    .responder
+                    .is_some_and(|old| old != (fwd, packet.sequence_number));
         }
         false
     }
@@ -317,12 +320,18 @@ mod tests {
     #[test]
     fn handshake_with_syn_payload_and_wrapped_ack_is_not_tuple_reuse() {
         let syn = PacketFeatures {
-            protocol: ip_protocol::TCP, flags: SYN_FLAG, sequence_number: u32::MAX - 3,
-            data_length: 8, ..Default::default()
+            protocol: ip_protocol::TCP,
+            flags: SYN_FLAG,
+            sequence_number: u32::MAX - 3,
+            data_length: 8,
+            ..Default::default()
         };
         let syn_ack = PacketFeatures {
-            protocol: ip_protocol::TCP, flags: SYN_FLAG | ACK_FLAG,
-            sequence_number: 123, sequence_number_ack: 5, ..Default::default()
+            protocol: ip_protocol::TCP,
+            flags: SYN_FLAG | ACK_FLAG,
+            sequence_number: 123,
+            sequence_number_ack: 5,
+            ..Default::default()
         };
         let mut handshake = TcpHandshake::default();
         handshake.observe(&syn, true);
@@ -334,7 +343,10 @@ mod tests {
         assert!(!reordered.starts_new(&syn, true));
         reordered.observe(&syn, true);
         assert!(!reordered.starts_new(&syn_ack, false));
-        let new_syn = PacketFeatures { sequence_number: 1000, ..syn };
+        let new_syn = PacketFeatures {
+            sequence_number: 1000,
+            ..syn
+        };
         assert!(handshake.starts_new(&new_syn, true));
     }
 

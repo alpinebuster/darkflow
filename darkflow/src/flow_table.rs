@@ -190,7 +190,17 @@ where
     /// Processes a packet when the caller schedules expiration scans separately.
     pub(crate) async fn process_packet_without_expiration_scan(&mut self, packet: &PacketFeatures) {
         let lookup = self.packet_lookup(packet);
-        self.apply_lookup(packet, lookup, []).await;
+        self.apply_lookup(packet, lookup, [], true).await;
+    }
+
+    /// Offline sequence extraction may decline to open a new sample for
+    /// a known connection's tail. Live entries are still updated normally.
+    #[allow(dead_code, reason = "Used by the offline Python binding")]
+    pub(crate) async fn process_packet_with_admission(
+        &mut self, packet: &PacketFeatures, allow_new: bool,
+    ) -> bool {
+        let lookup = self.packet_lookup(packet);
+        self.apply_lookup(packet, lookup, [], allow_new).await != 0
     }
 
     fn packet_lookup(&self, packet: &PacketFeatures) -> PacketLookup {
@@ -226,7 +236,7 @@ where
                         .await
                 }
             }
-            let consumed = self.apply_lookup(first, lookup, &packets[1..]).await;
+            let consumed = self.apply_lookup(first, lookup, &packets[1..], true).await;
             packets = &packets[consumed..];
         }
 
@@ -280,7 +290,7 @@ where
                     #[cfg(feature = "staged-flow-lookup")]
                     bucket_hint: None,
                 };
-                self.apply_lookup(packet, lookup, []).await;
+                self.apply_lookup(packet, lookup, [], true).await;
             }
             return;
         }
@@ -297,6 +307,7 @@ where
         mut packet: &'a PacketFeatures,
         mut lookup: PacketLookup,
         following: impl IntoIterator<Item = &'a PacketFeatures>,
+        allow_new: bool,
     ) -> usize {
         let mut following = following.into_iter();
         let mut consumed = 1;
@@ -355,8 +366,13 @@ where
                     self.deadlines.remove(&biflow_key, expired.deadline_bucket);
                     expired.flow.close_flow(packet.timestamp_us, cause);
                     self.output.export(expired.flow).await;
-                    self.create_and_insert_flow(packet, lookup).await;
-                    return consumed;
+                    if allow_new || restart {
+                        self.create_and_insert_flow(packet, lookup).await;
+                        return consumed;
+                    }
+                    // Only the single-packet offline admission path can deny
+                    // creation. The expired entry has already been exported.
+                    return 0;
                 }
 
                 #[cfg(feature = "experiment-deadline-index")]
@@ -426,6 +442,9 @@ where
                 }
             },
             Err(_) => {
+                if !allow_new {
+                    return 0;
+                }
                 self.create_and_insert_flow(packet, lookup).await;
             }
         }

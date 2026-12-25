@@ -41,7 +41,7 @@ impl<T: Flow> FlowTable<T> {
                 self.check_and_export_expired_flows(packet.timestamp_us)
                     .await;
             }
-            self.apply_lookup(packet, lookup, []).await;
+            self.apply_lookup(packet, lookup, [], true).await;
         }
     }
 }
@@ -120,7 +120,7 @@ mod tests {
         // Force a partial hash match even with a random per-table seed.
         let mut lookup = table.packet_lookup(&second);
         lookup.bucket_hint = Some(wrong_slot);
-        table.apply_lookup(&second, lookup, []).await;
+        table.apply_lookup(&second, lookup, [], true).await;
         table.process_staged_batch(&[], Sweep::PerPacket).await;
         table
             .process_staged_batch(&[packet(2, 2)], Sweep::PerPacket)

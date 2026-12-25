@@ -153,6 +153,19 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_sequence_length_ignores_padding_and_capture_truncation() {
+        let mut udp = vec![0_u8; 20];
+        udp[..8].copy_from_slice(&[0, 53, 0, 53, 0, 20, 0, 0]);
+        let bytes = build_ipv6_packet(ip_protocol::UDP, &udp);
+        let mut padded = bytes.clone();
+        padded.extend_from_slice(&[0; 16]);
+        for capture in [&bytes[..], &padded[..], &bytes[..48]] {
+            let packet = PacketFeatures::from_ipv6_packet(capture, 0, false).unwrap();
+            assert_eq!(packet.length, 60);
+        }
+    }
+
+    #[test]
     fn ipv6_hop_by_hop_extension_is_skipped_before_tcp_parse() {
         let mut payload = vec![0_u8; 8 + 20];
         payload[0] = ip_protocol::TCP;

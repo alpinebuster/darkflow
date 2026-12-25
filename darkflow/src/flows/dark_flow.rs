@@ -18,11 +18,68 @@ pub struct Darkflow {
     pub basic_flow: BasicFlow,
     /// The additional features.
     pub packet_seq: PacketSequence,
-    // Record the initiating SYN, independently of the retained feature prefix.
-    // Same direction + ISN is a retransmission, not another flow instance.
-    initial_syn: Option<(bool, u32)>,
-    seen_packet: bool,
-    responder_syn: Option<(bool, u32)>,
+    handshake: TcpHandshake,
+}
+
+/// Lightweight handshake identity, retained independently of the feature prefix.
+/// Direction is relative to the caller's stable orientation.
+#[derive(Clone, Default)]
+pub(crate) struct TcpHandshake {
+    seen: bool,
+    initiator: Option<(bool, u32)>,
+    syn_payload: u32,
+    inferred: bool,
+    responder: Option<(bool, u32)>,
+}
+
+impl TcpHandshake {
+    pub(crate) fn starts_new(&self, packet: &PacketFeatures, fwd: bool) -> bool {
+        if !self.seen {
+            return false;
+        }
+        if bare_syn(packet) {
+            return match self.initiator {
+                Some((direction, seq)) if direction == fwd => {
+                    if self.inferred {
+                        seq.wrapping_sub(packet.sequence_number) > u32::from(packet.data_length)
+                    } else {
+                        seq != packet.sequence_number
+                    }
+                }
+                _ => true,
+            };
+        }
+        if syn_ack(packet) {
+            let acked = packet.sequence_number_ack.wrapping_sub(1);
+            let matches = self.initiator.is_some_and(|(direction, seq)| {
+                direction != fwd && acked.wrapping_sub(seq) <= self.syn_payload
+            });
+            return !matches || self.responder.is_some_and(|old| old != (fwd, packet.sequence_number));
+        }
+        false
+    }
+
+    pub(crate) fn observe(&mut self, packet: &PacketFeatures, fwd: bool) {
+        if !self.seen {
+            self.seen = true;
+            if bare_syn(packet) {
+                self.initiator = Some((fwd, packet.sequence_number));
+                self.syn_payload = u32::from(packet.data_length);
+            } else if syn_ack(packet) {
+                self.initiator = Some((!fwd, packet.sequence_number_ack.wrapping_sub(1)));
+                self.inferred = true;
+            }
+        } else if bare_syn(packet) && self.inferred && !self.starts_new(packet, fwd) {
+            self.initiator = Some((fwd, packet.sequence_number));
+            self.syn_payload = u32::from(packet.data_length);
+            self.inferred = false;
+        } else if bare_syn(packet) && self.initiator == Some((fwd, packet.sequence_number)) {
+            self.syn_payload = self.syn_payload.max(u32::from(packet.data_length));
+        }
+        if syn_ack(packet) {
+            self.responder = Some((fwd, packet.sequence_number));
+        }
+    }
 }
 
 impl Darkflow {
@@ -34,22 +91,7 @@ impl Darkflow {
         fwd: bool,
         retain: bool,
     ) -> bool {
-        if !self.seen_packet {
-            self.seen_packet = true;
-            if bare_syn(packet) {
-                self.initial_syn = Some((fwd, packet.sequence_number));
-            } else if packet.protocol == ip_protocol::TCP
-                && packet.has_flag(SYN_FLAG)
-                && packet.has_flag(ACK_FLAG)
-            {
-                // Capture order can put the first SYN-ACK before its SYN.
-                // The acknowledgement still identifies the initiating ISN.
-                self.initial_syn = Some((!fwd, packet.sequence_number_ack.wrapping_sub(1)));
-            }
-        }
-        if syn_ack(packet) {
-            self.responder_syn = Some((fwd, packet.sequence_number));
-        }
+        self.handshake.observe(packet, fwd);
         let last_timestamp_us = self.basic_flow.last_timestamp_us;
         let terminated = self.basic_flow.update_flow(packet, fwd);
         if retain {
@@ -89,9 +131,7 @@ impl Flow for Darkflow {
             ),
             // The initialization of the additional features.
             packet_seq: PacketSequence::new(),
-            initial_syn: None,
-            seen_packet: false,
-            responder_syn: None,
+            handshake: TcpHandshake::default(),
         }
     }
 
@@ -100,22 +140,7 @@ impl Flow for Darkflow {
     }
 
     fn starts_new_instance(&self, packet: &PacketFeatures, fwd: bool) -> bool {
-        if !self.seen_packet {
-            return false;
-        }
-        if bare_syn(packet) {
-            return self.initial_syn != Some((fwd, packet.sequence_number));
-        }
-        if syn_ack(packet) {
-            // A capture may miss the next initiating SYN. Its SYN-ACK still
-            // exposes the initiator ISN and the responder ISN. Same pair is
-            // a retransmission; a different pair marks tuple reuse.
-            return self.initial_syn != Some((!fwd, packet.sequence_number_ack.wrapping_sub(1)))
-                || self
-                    .responder_syn
-                    .is_some_and(|old| old != (fwd, packet.sequence_number));
-        }
-        false
+        self.handshake.starts_new(packet, fwd)
     }
 
     fn close_flow(&mut self, timestamp_us: i64, cause: FlowExpireCause) {
@@ -287,6 +312,30 @@ mod tests {
         reordered.update_prefix(&syn_ack, false, false);
         assert!(!reordered.starts_new_instance(&syn, true));
         assert!(reordered.starts_new_instance(&other_syn, true));
+    }
+
+    #[test]
+    fn handshake_with_syn_payload_and_wrapped_ack_is_not_tuple_reuse() {
+        let syn = PacketFeatures {
+            protocol: ip_protocol::TCP, flags: SYN_FLAG, sequence_number: u32::MAX - 3,
+            data_length: 8, ..Default::default()
+        };
+        let syn_ack = PacketFeatures {
+            protocol: ip_protocol::TCP, flags: SYN_FLAG | ACK_FLAG,
+            sequence_number: 123, sequence_number_ack: 5, ..Default::default()
+        };
+        let mut handshake = TcpHandshake::default();
+        handshake.observe(&syn, true);
+        assert!(!handshake.starts_new(&syn_ack, false));
+        handshake.observe(&syn_ack, false);
+        assert!(!handshake.starts_new(&syn, true));
+        let mut reordered = TcpHandshake::default();
+        reordered.observe(&syn_ack, false);
+        assert!(!reordered.starts_new(&syn, true));
+        reordered.observe(&syn, true);
+        assert!(!reordered.starts_new(&syn_ack, false));
+        let new_syn = PacketFeatures { sequence_number: 1000, ..syn };
+        assert!(handshake.starts_new(&new_syn, true));
     }
 
     #[test]

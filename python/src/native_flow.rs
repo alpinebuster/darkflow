@@ -1,6 +1,6 @@
 //! Native flow-level binding. The CLI's FlowTable is the only partitioner;
 //! the wrapper adds cache metadata without changing flow/sequence semantics.
-use std::{cell::Cell, net::IpAddr, sync::Mutex};
+use std::{cell::Cell, collections::HashMap, net::IpAddr, sync::Mutex};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use common::ip_protocol;
@@ -8,7 +8,8 @@ use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyByte
 use tokio::{runtime::{Builder, Runtime}, sync::mpsc::{self, UnboundedReceiver}};
 
 use crate::{capture_reader::{CaptureReader, CapturedPacket}, flow_table::FlowTable,
-    flows::{dark_flow::Darkflow, row::Record, util::FlowExpireCause},
+    flow_key::{FlowKey, KeyOrientation},
+    flows::{dark_flow::{Darkflow, TcpHandshake}, row::Record, util::FlowExpireCause},
     network_packet, packet_features::PacketFeatures, Flow, MAX_BATCH};
 
 // Only the synchronous, single-reader offline task uses this metadata. Each
@@ -106,11 +107,22 @@ impl CaptureStats {
     fn snapshot(&self) -> Stats { (self.count, self.accepted, self.first, self.last, self.regressions, self.max_backward) }
 }
 
+/// History survives export, but never survives a PCAP. TCP can reopen
+/// only on distinguishable handshake evidence; UDP can reopen after idle.
+#[derive(Default)]
+struct ConnectionHistory {
+    handshake: TcpHandshake,
+    last_us: i64,
+}
+
 struct FlowState {
     reader: CaptureReader,
     table: FlowTable<NativeFlow>,
     receiver: UnboundedReceiver<NativeFlow>,
     stats: CaptureStats,
+    history: HashMap<FlowKey, ConnectionHistory>,
+    discarded_continuations: u64,
+    idle_timeout: u64,
     include_udp: bool,
     packet_limit: usize,
     interval_us: i64,
@@ -149,10 +161,36 @@ impl FlowState {
                     self.next_check = Some(clock.saturating_add(self.interval_us));
                 }
                 if let Some((features, header)) = decode_native(&captured, self.include_udp)? {
-                    self.stats.accepted += 1;
+                    let (key, orientation) = features.flow_key_value().canonicalize();
+                    let fwd = orientation == KeyOrientation::Canonical;
+                    let tcp = features.protocol == ip_protocol::TCP;
+                    let allow_new = self.history.get(&key).is_none_or(|old| {
+                        if tcp {
+                            old.handshake.starts_new(&features, fwd)
+                        } else {
+                            (features.timestamp_us.saturating_sub(old.last_us).max(0) as u128)
+                                > u128::from(self.idle_timeout) * 1_000_000
+                        }
+                    });
                     PACKET_CONTEXT.with(|c| c.set(Some(PacketContext { ordinal, header, limit: self.packet_limit })));
-                    self.table.process_packet_without_expiration_scan(&features).await;
+                    let assigned = self.table.process_packet_with_admission(&features, allow_new).await;
                     PACKET_CONTEXT.with(|c| c.set(None));
+                    let old = self.history.entry(key).or_insert_with(|| ConnectionHistory {
+                        last_us: features.timestamp_us, ..Default::default()
+                    });
+                    if assigned {
+                        self.stats.accepted += 1;
+                        if tcp && allow_new {
+                            old.handshake = TcpHandshake::default();
+                        }
+                    } else {
+                        self.discarded_continuations += 1;
+                    }
+                    if tcp && (assigned || !allow_new) {
+                        old.handshake.observe(&features, fwd);
+                    }
+                    // Dropped UDP tail packets still keep that session alive.
+                    old.last_us = old.last_us.max(features.timestamp_us);
                 }
                 if self.receiver.len() >= limit { break; }
             }
@@ -177,7 +215,7 @@ fn py_error(error: anyhow::Error) -> PyErr { PyRuntimeError::new_err(format!("{e
 #[pymethods]
 impl FlowReader {
     #[new]
-    #[pyo3(signature = (path, active_timeout=120, idle_timeout=60, expiration_check_interval=5, include_udp=true, packet_limit=None))]
+    #[pyo3(signature = (path, active_timeout=120, idle_timeout=5, expiration_check_interval=5, include_udp=true, packet_limit=None))]
     fn new(path: &str, active_timeout: u64, idle_timeout: u64, expiration_check_interval: u64,
         include_udp: bool, packet_limit: Option<usize>) -> PyResult<Self> {
         if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
@@ -190,7 +228,8 @@ impl FlowReader {
         let table = FlowTable::new(active_timeout, idle_timeout, None, sender, expiration_check_interval);
         let runtime = Builder::new_current_thread().build().map_err(|e| py_error(e.into()))?;
         Ok(Self { runtime, state: Mutex::new(FlowState { reader, table, receiver,
-            stats: CaptureStats::default(), include_udp, packet_limit: packet_limit.unwrap_or(usize::MAX),
+            stats: CaptureStats::default(), history: HashMap::new(), discarded_continuations: 0,
+            idle_timeout, include_udp, packet_limit: packet_limit.unwrap_or(usize::MAX),
             interval_us: (expiration_check_interval * 1_000_000) as i64, next_check: None,
             last_timestamp: None, eof: false, failed: false }) })
     }
@@ -202,6 +241,14 @@ impl FlowReader {
         let state = self.state.lock()
             .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
         Ok(state.reader.truncated_tail_offset())
+    }
+
+    /// Transport records deliberately excluded from a second sample after
+    /// an already-seen connection was exported. Not parser rejections.
+    #[getter]
+    fn discarded_continuation_packet_count(&self) -> PyResult<u64> {
+        let state = self.state.lock().map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
+        Ok(state.discarded_continuations)
     }
 
     /// (Active table entries, finalized entries waiting for the next batch).

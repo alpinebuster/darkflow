@@ -225,11 +225,9 @@ impl PacketFeatures {
                 destination_ip: Ipv6Addr::from(header.destination).into(),
                 protocol,
                 timestamp_us,
-                length: if capture_tcp_payload {
-                    declared_length.saturating_add(40)
-                } else {
-                    packet.len() as u16
-                },
+                // IPv4 and IPv6 both represent the declared IP packet size.
+                // Captured bytes may include link padding or be snaplen-truncated.
+                length: declared_length.saturating_add(40),
                 ttl: header.hop_limit,
                 ip_flags,
                 ..Self::default()

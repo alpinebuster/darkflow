@@ -38,7 +38,8 @@ impl Darkflow {
             if bare_syn(packet) {
                 self.initial_syn = Some((fwd, packet.sequence_number));
             } else if packet.protocol == ip_protocol::TCP
-                && packet.has_flag(SYN_FLAG) && packet.has_flag(ACK_FLAG)
+                && packet.has_flag(SYN_FLAG)
+                && packet.has_flag(ACK_FLAG)
             {
                 // Capture order can put the first SYN-ACK before its SYN.
                 // The acknowledgement still identifies the initiating ISN.
@@ -241,7 +242,8 @@ mod tests {
             ..Default::default()
         };
         assert!(!flow.starts_new_instance(&syn_ack, false));
-        let mut reordered = Darkflow::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
+        let mut reordered =
+            Darkflow::new(None::<String>, src, 12345, dst, 443, ip_protocol::TCP, 100);
         reordered.update_prefix(&syn_ack, false, false);
         assert!(!reordered.starts_new_instance(&syn, true));
         assert!(reordered.starts_new_instance(&other_syn, true));

@@ -1,13 +1,9 @@
 # UNSW-NB15 feature extraction
 
 ```bash
-<<<<<<< HEAD
 darkflow -f unsw-nb15 -o csv --header --export-path unsw.csv pcap trace.pcap
 darkflow -f unsw-nb15 --export-path unsw.parquet pcap trace.pcapng
 sudo darkflow -f unsw-nb15 --export-path live.parquet realtime eth0
-=======
-rustiflow -f unsw-nb15 -o csv --header --export-path unsw.csv pcap trace.pcap
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 ```
 
 The 47 fields follow the [full dataset dictionary](https://research.unsw.edu.au/projects/unsw-nb15-dataset).
@@ -18,7 +14,6 @@ and absolute timestamps. Derived service and connection counts remain.
 
 ## Definitions used by DarkFlow
 
-<<<<<<< HEAD
 | Fields | DarkFlow definition |
 | --- | --- |
 | `srcip`, `sport`, `dstip`, `dsport`, `proto` | Source and destination follow the first observed packet. Protocol is a name. Capture supports IPv4/IPv6 TCP, UDP, and ICMP. ICMP ports are zero. |
@@ -40,19 +35,6 @@ Packet direction, segmentation, timeouts, service inference, and application
 aggregation can produce values that differ from the published CSVs. This
 profile has been tested with deterministic captures and has not been matched
 row-for-row against the original dataset.
-=======
-* The first observed packet sets orientation. Each direction uses its first
-  TTL or hop limit, TCP window and sequence. Missing values use zero.
-  Service lookup tries destination then source. State follows observed
-  handshake, traffic directions and teardown. `ct_state_ttl` uses
-  [thesis algorithm 3.3](https://www.researchgate.net/publication/328784548_Designing_an_online_and_reliable_statistical_anomaly_detection_framework_for_dealing_with_large_high-speed_network_traffic).
-* Bytes count IP lengths. Directional load is
-  `8 × (bytes − integer mean size) / duration`, or zero at zero duration.
-  Loss counts observed TCP retransmissions.
-* Start and end use whole Unix seconds. Duration and matched handshake
-  intervals use seconds. Directional interarrival means and population
-  standard deviations use milliseconds.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ### Application metadata
 

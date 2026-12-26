@@ -16,6 +16,7 @@ use log::{debug, error};
 use tokio::{sync::mpsc, task::JoinSet};
 use zerocopy::FromBytes;
 
+#[cfg(test)]
 pub async fn read_pcap_file<T>(
     path: &str,
     exporter: impl FlowSink<T>,
@@ -28,71 +29,97 @@ pub async fn read_pcap_file<T>(
 where
     T: Flow,
 {
-    let shard_count =
-        NonZeroUsize::new(usize::from(num_threads)).context("thread count must be at least 1")?;
+    let (capture, _) = CaptureReader::open(path)?;
+    capture
+        .process::<T>(
+            exporter,
+            num_threads,
+            active_timeout,
+            idle_timeout,
+            early_export,
+            expiration_check_interval,
+        )
+        .await
+}
 
-    debug!("Opening the pcap file: {:?} ...", path);
+impl CaptureReader {
+    pub async fn process<T: Flow>(
+        mut self,
+        exporter: impl FlowSink<T>,
+        num_threads: u8,
+        active_timeout: u64,
+        idle_timeout: u64,
+        early_export: Option<NonZeroU64>,
+        expiration_check_interval: u64,
+    ) -> anyhow::Result<()> {
+        let shard_count = NonZeroUsize::new(usize::from(num_threads))
+            .context("thread count must be at least 1")?;
+        let path = self.path.clone();
 
-    let capture = CaptureReader::open(path)?;
-    let (senders, workers) = spawn_shard_workers::<T>(
-        num_threads,
-        exporter,
-        active_timeout,
-        idle_timeout,
-        early_export,
-        expiration_check_interval,
-    );
-    let dispatcher = ShardDispatcher::new(shard_count, senders);
-    let read = dispatch_packets(
-        capture,
-        dispatcher,
-        T::CAPTURE_TCP_PAYLOAD,
-        (expiration_check_interval * 1_000_000) as i64,
-    )
-    .await;
-    // No dispatchers remain, even on a read error. Let every worker finalize
-    // its valid prefix and check for a panic before accepting the export.
-    let processed = finish_shard_workers(workers).await?;
-    let decoded = read.with_context(|| format!("stopped reading {path}"))?;
-    anyhow::ensure!(
-        processed == decoded,
-        "offline capture decoded {decoded} packets but flow shards processed {processed}",
-    );
-    debug!("Finished reading the pcap file: {path:?}");
-    Ok(())
+        let (senders, workers) = spawn_shard_workers::<T>(
+            num_threads,
+            &exporter,
+            active_timeout,
+            idle_timeout,
+            early_export,
+            expiration_check_interval,
+        );
+        let dispatcher = ShardDispatcher::new(shard_count, senders);
+        let read = dispatch_packets(
+            &mut self,
+            dispatcher,
+            T::CAPTURE_TCP_PAYLOAD,
+            (expiration_check_interval * 1_000_000) as i64,
+            || exporter.is_closed(),
+        )
+        .await;
+        drop(exporter);
+
+        // Finalize the valid prefix before returning a read error.
+        let processed = finish_shard_workers(workers).await?;
+        let decoded = read.with_context(|| format!("stopped reading {path}"))?;
+        anyhow::ensure!(
+            processed == decoded,
+            "offline capture decoded {decoded} packets but flow shards processed {processed}",
+        );
+        debug!("Finished reading the pcap file: {path:?}");
+        Ok(())
+    }
 }
 
 async fn dispatch_packets(
-    mut capture: CaptureReader,
+    capture: &mut CaptureReader,
     mut dispatcher: ShardDispatcher,
     capture_tcp_payload: bool,
     check_interval_us: i64,
+    output_closed: impl Fn() -> bool,
 ) -> anyhow::Result<u64> {
-    // A corrupt record ends the read like end of file, but is reported once
-    // the packets before it have been dispatched.
     let mut decoded = 0;
     let mut next_check_time_us = None;
     let mut last_timestamp_us = None;
     let result = 'read: loop {
+        anyhow::ensure!(!output_closed(), "output writer stopped");
         #[cfg(feature = "gpu-fold")]
         anyhow::ensure!(!crate::gpu::failed(), "GPU worker unavailable");
+
         let window = match capture.next_window() {
             Ok(Some(window)) => window,
             Ok(None) => break Ok(decoded),
             Err(error) => break Err(error),
         };
         for packet in window {
-            let (timestamp_us, data) = match packet {
-                Ok(packet) => (packet.timestamp_us, packet.data),
+            let packet = match packet {
+                Ok(packet) => packet,
                 Err(error) => break 'read Err(error),
             };
+            let timestamp_us = packet.timestamp_us;
             last_timestamp_us = Some(timestamp_us);
             if next_check_time_us.is_none_or(|next_check| timestamp_us >= next_check) {
                 dispatcher.expire(timestamp_us).await?;
                 next_check_time_us = Some(timestamp_us.saturating_add(check_interval_us));
             }
 
-            if let Some(features) = decode_frame(data, timestamp_us, capture_tcp_payload) {
+            if let Some(features) = decode_frame(packet.data, timestamp_us, capture_tcp_payload) {
                 decoded += 1;
                 if let Some(shard) = dispatcher.push(features) {
                     dispatcher.send_pending(shard).await?;
@@ -100,6 +127,7 @@ async fn dispatch_packets(
             }
         }
     };
+
     if let Some(timestamp_us) = last_timestamp_us {
         dispatcher.expire(timestamp_us).await?;
         for sender in &dispatcher.senders {
@@ -110,6 +138,49 @@ async fn dispatch_packets(
         }
     }
     result
+}
+
+/// Locate the network header once, then decode Ethernet and Linux cooked
+/// frames through the same IP parser, including single-tag VLAN captures.
+pub(crate) fn decode_frame(
+    data: &[u8],
+    timestamp_us: i64,
+    capture_tcp_payload: bool,
+) -> Option<PacketFeatures> {
+    let Ok((ethernet, ethernet_payload)) = EthernetHeader::ref_from_prefix(data) else {
+        error!("Error parsing packet...");
+        return None;
+    };
+    let (mut ether_type, mut payload) = match ethernet.ether_type.get() {
+        kind @ (ETHER_TYPE_IPV4 | ETHER_TYPE_IPV6 | ETHER_TYPE_VLAN) => (kind, ethernet_payload),
+        _ => {
+            let Ok((cooked, payload)) = LinuxCookedHeader::ref_from_prefix(data) else {
+                debug!("Packet too short for Linux cooked capture header");
+                return None;
+            };
+            (cooked.protocol.get(), payload)
+        }
+    };
+    if ether_type == ETHER_TYPE_VLAN {
+        let Ok((tag, inner)) = VlanTag::ref_from_prefix(payload) else {
+            debug!("VLAN packet too short to contain inner EtherType");
+            return None;
+        };
+        ether_type = tag.ether_type.get();
+        payload = inner;
+    }
+    match ether_type {
+        ETHER_TYPE_IPV4 => {
+            PacketFeatures::from_ipv4_packet(payload, timestamp_us, capture_tcp_payload)
+        }
+        ETHER_TYPE_IPV6 => {
+            PacketFeatures::from_ipv6_packet(payload, timestamp_us, capture_tcp_payload)
+        }
+        _ => {
+            debug!("Unsupported EtherType: {ether_type:#06x}");
+            None
+        }
+    }
 }
 
 /// Packets routed to a shard per channel send.
@@ -184,53 +255,10 @@ impl ShardDispatcher {
     }
 }
 
-/// Locate the network header once, then decode Ethernet and Linux cooked
-/// frames through the same IP parser, including single-tag VLAN captures.
-pub(crate) fn decode_frame(
-    data: &[u8],
-    timestamp_us: i64,
-    capture_tcp_payload: bool,
-) -> Option<PacketFeatures> {
-    let Ok((ethernet, ethernet_payload)) = EthernetHeader::ref_from_prefix(data) else {
-        error!("Error parsing packet...");
-        return None;
-    };
-    let (mut ether_type, mut payload) = match ethernet.ether_type.get() {
-        kind @ (ETHER_TYPE_IPV4 | ETHER_TYPE_IPV6 | ETHER_TYPE_VLAN) => (kind, ethernet_payload),
-        _ => {
-            let Ok((cooked, payload)) = LinuxCookedHeader::ref_from_prefix(data) else {
-                debug!("Packet too short for Linux cooked capture header");
-                return None;
-            };
-            (cooked.protocol.get(), payload)
-        }
-    };
-    if ether_type == ETHER_TYPE_VLAN {
-        let Ok((tag, inner)) = VlanTag::ref_from_prefix(payload) else {
-            debug!("VLAN packet too short to contain inner EtherType");
-            return None;
-        };
-        ether_type = tag.ether_type.get();
-        payload = inner;
-    }
-    match ether_type {
-        ETHER_TYPE_IPV4 => {
-            PacketFeatures::from_ipv4_packet(payload, timestamp_us, capture_tcp_payload)
-        }
-        ETHER_TYPE_IPV6 => {
-            PacketFeatures::from_ipv6_packet(payload, timestamp_us, capture_tcp_payload)
-        }
-        _ => {
-            debug!("Unsupported EtherType: {ether_type:#06x}");
-            None
-        }
-    }
-}
-
 /// Creates shard channels to FlowTables and spawns processing tasks for each shard.
 fn spawn_shard_workers<T>(
     num_shards: u8,
-    exporter: impl FlowSink<T>,
+    exporter: &impl FlowSink<T>,
     active_timeout: u64,
     idle_timeout: u64,
     early_export: Option<NonZeroU64>,

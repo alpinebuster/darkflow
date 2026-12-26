@@ -1,6 +1,5 @@
 # Realtime benchmark procedure
 
-<<<<<<< HEAD
 Use Tier 2 whenever two dedicated Linux machines are available. Keep development measurements and reference results separate.
 
 | Tier | Setup | What it measures |
@@ -8,10 +7,6 @@ Use Tier 2 whenever two dedicated Linux machines are available. Keep development
 | 1 · Local virtual | [Replay and veth](profiling/README.md) | Development, profiling and regression checks within the local CPU budget |
 | 1 · Local physical | [Home NICs and iperf3](benchmark-history.md) | End-to-end smoke tests up to 1 Gb/s |
 | 2 · Reference | Independent pktgen sender and DarkFlow receiver connected NIC to NIC | Delivered wire load, capture losses and finalized packet counts |
-=======
-Use [Tier 1](profiling/README.md) for local profiling and [home NIC checks](benchmark-history.md).
-Reserve Tier 2 for dedicated physical hosts.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ## Tier 2 setup
 
@@ -92,7 +87,6 @@ Use `--calibrate-only` for generation, `--repeat` for pairs and `--seconds`
 for length. Alternate builds, repeat 30–60 s comparisons, qualify promising
 rates for at least five minutes and run longer endurance checks.
 
-<<<<<<< HEAD
 On an isolated path that loses reverse forwarding state during a long
 one-way trial, try `--seconds 300 --calibration-seconds 10 --refresh-prime-at 150`
 with `--prime`. This repeats one link-local ping from RX to TX about 150 seconds
@@ -309,32 +303,6 @@ additional local space for a temporary CSV of the selected columns.
 The JSON keys `csv_packets` and `csv_size_samples` retain their existing
 names for both formats. They refer to the packet total in the final export
 and to live file size samples for the selected format.
-=======
-* Rates use Gb/s and Mpps. A `--size` of 64–9018 includes FCS. Add 20
-  byte-times for preamble and gap. Check MTU for jumbo traffic. The
-  [variable profiles](profiling/README.md#variable-frame-sizes) model size only.
-* Default Linux pktgen sends IPv4 UDP to randomized destination ports.
-  Select workers with `--cpus 0,1`. Label shared-tuple `--burst` runs
-  separately from single-packet pacing. `--pktgen-unshared` requires burst
-  1. `--pktgen-no-timestamp` skips the sender’s payload timestamp.
-  Qualification checks each worker’s interface, queue, flags and burst.
-  Worker windows must overlap. Rates span the earliest start to the last stop.
-* `--prime` sends a reverse ping before each window. For one-way IPv4 UDP
-  compare cold starts with `--warmup-udp`, four 64-byte frames on ports
-  10 and 9001 at 25 ms spacing before capture and counters. Keep both
-  conditions. The recorded warm-up count measures submissions.
-* For paths with aging forwarding state, test `--seconds 300
-  --calibration-seconds 10 --refresh-prime-at 150` with `--prime`.
-  For endurance runs use `--refresh-prime-every 150` instead of a single pulse.
-  Inspect `refresh.json` per link. The request must transmit during live
-  load. A diverted reply can leave ping waiting. Record reverse traffic
-  and any extra frames. Incidental transmissions can refresh state too.
-* Calibration and pktgen accept 1–300 s. Live verbs TX accepts 1–3600 s.
-  Calibration defaults to the live duration up to 300 s. Longer trials
-  enable wire intervals and default to at most 10 s of calibration,
-  reduced at high rates to stay below 2³² minimum frames. Always report
-  both durations. The controller checks the offered load in each.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ## Optional direct receiver
 
@@ -342,7 +310,6 @@ Use [verbs ingress](profiling/verbs.md) only on isolated mlx5 ports.
 Deploy a matching `--features verbs-ingress` build and pass `--binary NAME
 --verbs-queues N`. Sender and receiver backends are independent.
 
-<<<<<<< HEAD
 For multi-packet reception add `--verbs-striding 1048576x64`. This sets the
 receiver's `DARKFLOW_VERBS_STRIDING` and checks the requested queue count,
 strides per queue and bytes per stride against the receiver log. A missing
@@ -402,15 +369,6 @@ involved. Reconciliation requires the final CSV packet total to equal parsed
 updates, which cannot exceed completed receives. Background traffic and
 unsupported protocols can make the physical, completed and parsed counts
 differ. A complete run also requires zero port misses and exact test totals.
-=======
-* Give `--rx-cpus` one allowed CPU per queue. `--separate-aux` uses the
-  remaining CPUs for helpers. Check SMT siblings, cache domains, and
-  `--runtime-workers`. `--poll-nice` changes only polling thread priorities.
-* Check registered memory before `--verbs-striding 1048576x64`.
-  `--reserve-per-queue` sizes initial flow tables. `--staged-lookup`
-  needs the corresponding build feature. Use `--reorder-ns` to test
-  timestamp ordering. Report late, forced and remaining events.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ### Cross-check packet semantics
 
@@ -434,7 +392,6 @@ workdir. Install libibverbs development headers. Build there.
 
 ```bash
 cc -O3 -march=native -Wall -Wextra -Werror -pthread verbs_tx.c -libverbs -o verbs_tx
-<<<<<<< HEAD
 ```
 
 On the workstation add `--verbs-flows 55535 --size 364 --cpus "$(seq -s, 0 15)"`
@@ -464,9 +421,6 @@ on each transmitting host.
 
 ```bash
 cc -O3 -march=native -Wall -Wextra -Werror -pthread -DDARKFLOW_EMPW \
-=======
-cc -O3 -march=native -Wall -Wextra -Werror -pthread -DRUSTIFLOW_EMPW \
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
   verbs_tx.c -libverbs -lmlx5 -o verbs_tx_empw
 ```
 
@@ -564,7 +518,7 @@ TC reports `grouped_skbs` and `extra_segments` across matched events,
 including ring drops. A three-segment event adds one group and two extra
 segments. Grouping prevents per-packet verification even with matching
 payload totals. Missing counters also fail `single_segment_events`.
-Use matching receiver scripts, RustiFlow and TC objects.
+Use matching receiver scripts, DarkFlow and TC objects.
 
 Read physical, vport, capture, parser and export counts in order. Separate
 background traffic. Direct verbs uses the port miss counter. Kernel netdev

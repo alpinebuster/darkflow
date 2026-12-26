@@ -1,4 +1,4 @@
-# Darkflow
+# DarkFlow
 
 DarkFlow reconstructs bidirectional network flows and extracts per-flow
 features for intrusion detection research and dataset generation. It reads
@@ -21,9 +21,9 @@ darkflow -c config.toml pcap trace.pcap                          # settings from
 darkflow                                                         # interactive TUI
 ```
 
-Open the settings editor with `rustiflow` or see `rustiflow --help`.
+Open the settings editor with `darkflow` or see `darkflow --help`.
 To load [TOML](config.toml) instead of global settings, run
-`rustiflow -c config.toml pcap trace.pcap` in a fresh output directory.
+`darkflow -c config.toml pcap trace.pcap` in a fresh output directory.
 Missing files and unknown options fail before export. Capture options
 follow the command. See [configuration and resource limits](docs/configuration.md).
 
@@ -185,9 +185,9 @@ final row:
 
 ## Realtime capture
 
-On Linux, `rustiflow inspect --json` lists visible interfaces and build
+On Linux, `darkflow inspect --json` lists visible interfaces and build
 options without opening a capture or output. Pass names to restrict discovery,
-for example `rustiflow inspect eth0 eth1`. RX and TX are kernel queue counts.
+for example `darkflow inspect eth0 eth1`. RX and TX are kernel queue counts.
 A matching RDMA port and clock do not guarantee direct queue support.
 
 ![DF Architecture Realtime](./docs/figures/realtime.png)
@@ -200,12 +200,12 @@ When updating a manual installation, update the executable before replacing
 the eBPF objects.
 
 TC counts kernel events. When GRO or GSO groups several segments into
-one event, RustiFlow reports the extra segments at shutdown. Their
+one event, DarkFlow reports the extra segments at shutdown. Their
 individual timestamps and packet features cannot be recovered.
 
 **[Direct verbs](docs/profiling/verbs.md) diverts traffic away from the kernel.
 Use only isolated test interfaces.** Build with `--features verbs-ingress`.
-Run `sudo rustiflow -f rustiflow realtime eth1 --backend verbs` for
+Run `sudo darkflow -f rustiflow realtime eth1 --backend verbs` for
 ingress only. Use `--threads` before `realtime` for one to 32 mlx5 queues.
 Use `realtime eth1 --backend verbs --verify-rss` to check the queue
 assignment of decoded packets. Use untagged traffic without IPv4

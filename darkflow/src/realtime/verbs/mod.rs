@@ -22,6 +22,14 @@ use super::{
     PacketFeatures, Shutdown,
 };
 
+pub(super) fn env_var(name: &str) -> Result<Option<String>, std::env::VarError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Default)]
 struct Totals {
     frames: u64,
@@ -36,7 +44,7 @@ async fn process<T: Flow>(
     control: watch::Receiver<Shutdown>,
     latency: Option<Arc<CaptureLatency>>,
 ) -> anyhow::Result<Totals> {
-    let mut age_bounds = std::env::var_os("DARKFLOW_REALTIME_STATS")
+    let mut age_bounds = env_var("DARKFLOW_REALTIME_STATS")?
         .filter(|value| value == "bounded")
         .map(|_| age::AgeBounds::default());
     let mut poller = queue.into_poller(index);
@@ -114,13 +122,11 @@ pub(super) async fn run<T: Flow>(
     settings: FlowTableSettings,
     output: OutputConfig,
 ) -> Result<u64> {
-    let reserve = match std::env::var("RUSTIFLOW_VERBS_RESERVE_PER_QUEUE") {
-        Ok(value) => value
-            .parse::<usize>()
-            .context("invalid DARKFLOW_VERBS_RESERVE_PER_QUEUE")?,
-        Err(std::env::VarError::NotPresent) => 4096,
-        Err(error) => return Err(error.into()),
-    };
+    let reserve = env_var("DARKFLOW_VERBS_RESERVE_PER_QUEUE")?
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .context("invalid DARKFLOW_VERBS_RESERVE_PER_QUEUE")?
+        .unwrap_or(4096);
     let names = std::iter::once(&args.interface).chain(&args.additional);
     let counts = queue_counts(threads, 1 + args.additional.len())?;
     let mut receivers = Vec::new();
@@ -180,7 +186,7 @@ async fn run_queues<T: Flow>(
 ) -> Result<u64> {
     let stopping = super::stop_signals()?;
     let threads = queues.len();
-    let latency = std::env::var_os("RUSTIFLOW_REALTIME_STATS")
+    let latency = env_var("DARKFLOW_REALTIME_STATS")?
         .map(|_| Arc::new(CaptureLatency::new(threads, 0)));
     let (stop, running) = watch::channel(Shutdown::Running);
     let mut tasks = JoinSet::new();

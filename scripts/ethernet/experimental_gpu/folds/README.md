@@ -1,6 +1,6 @@
 # GPU measurement library
 
-The optional [Rust adapter](../../../../rustiflow/src/flows/features/biflow/deferred.rs)
+The optional [Rust adapter](../../../../darkflow/src/flows/features/biflow/deferred.rs)
 keeps ordering, keys, lifecycle and export on the CPU. The device owns
 length, timing and bulk summaries.
 

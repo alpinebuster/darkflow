@@ -1,7 +1,7 @@
-diff --git a/rustiflow/src/output.rs b/rustiflow/src/output.rs
+diff --git a/darkflow/src/output.rs b/darkflow/src/output.rs
 index 4ca12e2..b2d432c 100644
---- a/rustiflow/src/output.rs
-+++ b/rustiflow/src/output.rs
+--- a/darkflow/src/output.rs
++++ b/darkflow/src/output.rs
 @@ -2,6 +2,9 @@ mod connection_order;
  mod parquet;
  mod rotation;
@@ -12,10 +12,10 @@ index 4ca12e2..b2d432c 100644
  use crate::{
      args::{ExportMethodType, OutputConfig},
      export_profile,
-diff --git a/rustiflow/src/output/parquet.rs b/rustiflow/src/output/parquet.rs
+diff --git a/darkflow/src/output/parquet.rs b/darkflow/src/output/parquet.rs
 index fcc2295..4fd3ac7 100644
---- a/rustiflow/src/output/parquet.rs
-+++ b/rustiflow/src/output/parquet.rs
+--- a/darkflow/src/output/parquet.rs
++++ b/darkflow/src/output/parquet.rs
 @@ -3,7 +3,7 @@ use std::{
      net::Ipv4Addr,
      sync::{
@@ -137,10 +137,10 @@ index fcc2295..4fd3ac7 100644
          descriptors: physical.columns().to_vec(),
          properties,
          interrupted: AtomicBool::new(false),
-diff --git a/rustiflow/src/realtime.rs b/rustiflow/src/realtime.rs
+diff --git a/darkflow/src/realtime.rs b/darkflow/src/realtime.rs
 index 397c384..95d8764 100644
---- a/rustiflow/src/realtime.rs
-+++ b/rustiflow/src/realtime.rs
+--- a/darkflow/src/realtime.rs
++++ b/darkflow/src/realtime.rs
 @@ -392,6 +392,42 @@ impl SourceBatcher {
      }
  }

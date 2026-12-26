@@ -140,13 +140,11 @@ pub(super) fn open(interface: &str, count: usize) -> anyhow::Result<(Receiver, V
         "verbs requires --threads between 1 and 32"
     );
     let info = crate::interfaces::lookup(interface)?;
-    let window_ns = match std::env::var("RUSTIFLOW_VERBS_REORDER_NS") {
-        Ok(value) => value
-            .parse::<u64>()
-            .context("invalid DARKFLOW_VERBS_REORDER_NS")?,
-        Err(std::env::VarError::NotPresent) => 0,
-        Err(error) => return Err(error.into()),
-    };
+    let window_ns = super::env_var("DARKFLOW_VERBS_REORDER_NS")?
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("invalid DARKFLOW_VERBS_REORDER_NS")?
+        .unwrap_or(0);
     ensure!(
         window_ns <= 1_000_000,
         "receive ordering window exceeds 1 ms"

@@ -2,7 +2,6 @@
 
 ## Standard use
 
-<<<<<<< HEAD
 | Task | Previous requirement | Recommended command |
 | --- | --- | --- |
 | Native Linux release with TC | Two release eBPF builds plus a userspace build | `cargo build --release` with the [prerequisites](../README.md#prerequisites) |
@@ -15,8 +14,6 @@ Implicit paths protect existing files. Explicit paths still replace files.
 Use `-o print`
 for stdout. Select a different path for each simultaneous capture.
 
-=======
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 ### User settings
 
 [TOML](../config.toml) replaces [global flags](../README.md#quick-start).
@@ -43,13 +40,12 @@ is untouched. Rotation is off by default and unavailable for stdout.
 
 Each file repeats the requested CSV header or Parquet schema. The positive
 MiB target is checked after a complete text chunk or row group, before the
-Parquet footer. RustiFlow syncs and closes each file before publishing its
+Parquet footer. DarkFlow syncs and closes each file before publishing its
 numbered name. A failed run can leave complete members and a `.partial` file.
 Check exit status and readback. Directory changes are not synced.
 
 ### Build and state
 
-<<<<<<< HEAD
 Only the DarkFlow exporter uses the compact representations. See the
 [layout comparison](engineering-notes.md#2026-12-18-default-darkflow-state-layout)
 and [matched experiments](profiling/experiments.md#results).
@@ -84,23 +80,9 @@ would reserve the largest variant for every flow.
 ### Runtime inventory
 
 All names below have the prefix `DARKFLOW_` unless shown in full.
-=======
-See [Linux capture](../README.md#realtime-capture) for hooks and privileges.
-Use [direct steering](profiling/verbs.md) only on isolated ports. It diverts
-traffic away from the kernel.
-
-Cargo features add to [compact-biflow](profiling/experiments.md#compact-flow-state).
-Use `--no-default-features` for scalar state. Add `--features compact-flow`
-to that command for one-way UDP.
-
-### Runtime inventory
-
-Prefix each variable with `RUSTIFLOW_`.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 | Setting | Default or use |
 | --- | --- |
-<<<<<<< HEAD
 | `EBPF_DIR` | Advanced deployment override. Search only this directory if set. Otherwise prefer embedded standard objects, then installed and development files for external builds. Non-Linux builds use offline processing and realtime stubs. |
 | `EXPERIMENT_INGRESS` | Unset means split TC. Benchmark `single-tc`, `xdp-driver` or `xdp-skb` on ingress only. **Only select `verbs` on a dedicated, isolated mlx5 port. It diverts traffic away from the kernel.** Requires the feature and `--ingress-only`, without graph or promiscuity. Invalid or unavailable selections fail. |
 | `EXPERIMENT_SINGLE_TC` | Removed. Replace with `EXPERIMENT_INGRESS=single-tc` and the shared experimental object. |
@@ -150,33 +132,11 @@ For example, the following command calculates a setting on the capture host
 for a 120 ms stall. Supply peak packets/s in the busiest **software ring of
 each family**. For two-hook capture, use the higher peak across the two hooks
 for each family and omit `--ingress-only`.
-=======
-| `EBPF_DIR` | Exclusive object directory if supplied. Otherwise embedded objects first. |
-| `EXPERIMENT_INGRESS` | Split TC unless selecting an [experimental backend](profiling/experiments.md#building-the-experimental-ebpf-objects) or verbs. |
-| `REALTIME_SHARD_BATCH_SIZE` | 512 packets |
-| `REALTIME_SHARD_QUEUE_CAPACITY`, `REALTIME_SOURCE_DISPATCH_QUEUE_CAPACITY` | 512 and 1024 batches respectively |
-| `TEXT_QUEUE_CAPACITY`, `PARQUET_QUEUE_CAPACITY` | 256 rows per text encoder, direct Parquet projection unless configured |
-| `REALTIME_STATS` | `1` for full instrumentation, `latency` for sampling, `bounded` for [verbs bounds](profiling/verbs.md#feature-age-bounds) |
-| `PROFILE_EXPORT_BREAKDOWN`, `PROFILE_RESOURCE_SUMMARY` | Set to 1 for [profiling](profiling/README.md). Measure overhead separately. |
-
-## Sizing event rings
-
-Eight 64 MiB rings per family per hook require 1 GiB for ingress or
-2 GiB for both. Supply peak packets/s on each family's busiest software
-ring across enabled hooks. Omit `--ingress-only` for both.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ```bash
 python3 docs/profiling/size_event_rings.py --ingress-only --cap-mib 65 \
   --stall-ms 120 --ipv4-hot-pps 1350000 --ipv6-hot-pps 10000
 ```
 
-<<<<<<< HEAD
 Set `DARKFLOW_EXPERIMENT_RING_BYTES` to the printed value for the capture.
 The calculator reports an error if the requested burst exceeds the budget.
-=======
-Set `RUSTIFLOW_EXPERIMENT_RING_BYTES` to the resulting IPv4 size, IPv6 size
-and total cap in bytes. Ring sizes must be powers of two of at least one
-host page. Budget separately for metadata, flows and export. Smaller rings
-may drop events during stalls.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3

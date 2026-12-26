@@ -29,10 +29,10 @@ fn invalid_capture_selection_preserves_the_output() {
         ),
     ] {
         fs::write(&path, "original").unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rustiflow"));
-        command.env_remove("RUSTIFLOW_EXPERIMENT_INGRESS");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_darkflow"));
+        command.env_remove("DARKFLOW_EXPERIMENT_INGRESS");
         if let Some(value) = experiment {
-            command.env("RUSTIFLOW_EXPERIMENT_INGRESS", value);
+            command.env("DARKFLOW_EXPERIMENT_INGRESS", value);
         }
         let result = command
             .args(["-f", "basic", "-o", "csv", "--export-path"])
@@ -95,8 +95,8 @@ fn multiple_interfaces_require_explicit_scope_and_distinct_file_outputs() {
             "file output",
         ),
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_rustiflow"))
-            .env_remove("RUSTIFLOW_EXPERIMENT_INGRESS")
+        let result = Command::new(env!("CARGO_BIN_EXE_darkflow"))
+            .env_remove("DARKFLOW_EXPERIMENT_INGRESS")
             .current_dir(dir.path())
             .args(["-f", "rustiflow", "-o", format, "--export-path"])
             .arg(&path)
@@ -131,8 +131,8 @@ fn status_stream_reports_failures_before_readiness_without_printing_flows() {
             "--status-json needs file output without a packet graph",
         ),
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_rustiflow"))
-            .env_remove("RUSTIFLOW_EXPERIMENT_INGRESS")
+        let result = Command::new(env!("CARGO_BIN_EXE_darkflow"))
+            .env_remove("DARKFLOW_EXPERIMENT_INGRESS")
             .args(["-f", "rustiflow", "-o", format, "realtime", "--status-json"])
             .args(options)
             .output()

@@ -192,7 +192,7 @@ int main(int argc, char **argv) {
           "load XDP sender");
     program = bpf_program__fd(tx);
     // Driver mode owns this hook.
-    const char *hook = getenv("RUSTIFLOW_EXPERIMENT_INGRESS");
+    const char *hook = getenv("DARKFLOW_EXPERIMENT_INGRESS");
     struct bpf_link *link = NULL;
     if (!hook || strcmp(hook, "xdp-driver")) {
         link = bpf_program__attach_xdp(rx, receiver);

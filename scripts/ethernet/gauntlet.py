@@ -428,7 +428,7 @@ def main():
     trial.add_argument("--size", required=True, choices=SIZES)
     trial.add_argument("--export", required=True, choices=EXPORTS)
     trial.add_argument("--rotate-mib", type=rotation_size, help="soft size target for numbered files")
-    trial.add_argument("--binary", default="target/release/rustiflow")
+    trial.add_argument("--binary", default="target/release/darkflow")
     trial.add_argument("--seconds", type=int, default=15)
     args = parser.parse_args()
     if args.seconds < 1:

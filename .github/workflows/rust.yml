@@ -51,7 +51,7 @@ jobs:
 
     - name: Verify CSV and Parquet fields against deterministic captures
       env:
-        RUSTIFLOW_BIN: target/release/rustiflow
+        DARKFLOW_BIN: target/release/darkflow
       run: |
         python3 -m venv "$RUNNER_TEMP/pcap-oracle"
         python="$RUNNER_TEMP/pcap-oracle/bin/python"

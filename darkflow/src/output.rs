@@ -262,12 +262,17 @@ pub fn spawn_output_writer<T: Flow>(
     Ok((FlowExporter::Shared(sender), task))
 }
 
-fn queue_capacity(key: &str) -> Result<Option<usize>> {
-    let value = match std::env::var(key) {
+/// Read an optional DarkFlow queue-capacity setting.
+fn queue_capacity_from_env(name: &str) -> Result<Option<usize>> {
+    let value = match std::env::var(name) {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    Ok(Some(parse_queue_capacity(name, value)?))
+}
+
+fn parse_queue_capacity(key: &str, value: String) -> Result<usize> {
     let capacity = value
         .parse::<usize>()
         .with_context(|| format!("invalid {key}"))?;
@@ -275,11 +280,12 @@ fn queue_capacity(key: &str) -> Result<Option<usize>> {
         (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity),
         "{key} outside channel limits"
     );
-    Ok(Some(capacity))
+    Ok(capacity)
 }
 
 fn text_queue_capacity() -> Result<usize> {
-    Ok(queue_capacity("DARKFLOW_TEXT_QUEUE_CAPACITY")?.unwrap_or(SHARD_FLOW_QUEUE_CAPACITY))
+    Ok(queue_capacity_from_env("DARKFLOW_TEXT_QUEUE_CAPACITY")?
+        .unwrap_or(SHARD_FLOW_QUEUE_CAPACITY))
 }
 
 trait ExportDestination: Write + Send {
@@ -386,7 +392,7 @@ fn spawn_writer<T: Flow>(
     let (destination, rotation, queue_capacity): (Box<dyn ExportDestination>, _, _) =
         match output.output {
             ExportMethodType::Parquet => {
-                let capacity = queue_capacity("RUSTIFLOW_PARQUET_QUEUE_CAPACITY")?;
+                let capacity = queue_capacity_from_env("DARKFLOW_PARQUET_QUEUE_CAPACITY")?;
                 if let Some(capacity) = capacity {
                     log::info!("Parquet projection queue capacity={capacity} per shard");
                 }

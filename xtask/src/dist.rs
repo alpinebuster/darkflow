@@ -126,7 +126,7 @@ struct Provenance {
 }
 
 impl Provenance {
-    /// Containers without `.git` supply RUSTIFLOW_COMMIT and SOURCE_DATE_EPOCH.
+    /// Containers without `.git` supply DARKFLOW_COMMIT and SOURCE_DATE_EPOCH.
     fn detect(version: &str, target_cpu: String) -> Result<Self, anyhow::Error> {
         let git_commit = capture(Command::new("git").args(["rev-parse", "HEAD"])).ok();
 
@@ -221,19 +221,19 @@ fn installed_guide(readme: &str) -> anyhow::Result<String> {
     let (usage, _) = usage
         .split_once("\n## Installing a release\n")
         .context("README.md is missing the end of the usage guide")?;
-    let mut usage = usage.replace("](config.toml)", "](../../rustiflow/config.toml.example)");
-    for dir in ["docs", "rustiflow"] {
+    let mut usage = usage.replace("](config.toml)", "](../../darkflow/config.toml.example)");
+    for dir in ["docs", "darkflow"] {
         usage = usage.replace(
             &format!("]({dir}/"),
-            &format!("](https://github.com/idlab-discover/RustiFlow/blob/main/{dir}/"),
+            &format!("](https://github.com/idlab-discover/DarkFlow/blob/main/{dir}/"),
         );
     }
     Ok(format!(
-        "# RustiFlow\n\n\
+        "# DarkFlow\n\n\
          Choose your own capture file and interface. For the TOML example,\n\
          copy the linked settings file to `config.toml`.\n\n\
          ## Quick start\n{usage}\n\
-         [Service environment example](../../rustiflow/environment.example) · [License](LICENSE)\n"
+         [Service environment example](../../darkflow/environment.example) · [License](LICENSE)\n"
     ))
 }
 
@@ -255,7 +255,7 @@ fn stage(bundle: &Path) -> Result<(), anyhow::Error> {
             "share/darkflow/environment.example",
             0o644,
         ),
-        ("LICENSE", "share/doc/rustiflow/LICENSE", 0o644),
+        ("LICENSE", "share/doc/darkflow/LICENSE", 0o644),
         ("packaging/install.sh", "install.sh", 0o755),
     ];
 
@@ -268,7 +268,7 @@ fn stage(bundle: &Path) -> Result<(), anyhow::Error> {
             .with_context(|| format!("failed to copy {source} into the bundle"))?;
         set_mode(&target, mode)?;
     }
-    let guide = bundle.join("share/doc/rustiflow/README.md");
+    let guide = bundle.join("share/doc/darkflow/README.md");
     let readme = fs::read_to_string("README.md").context("reading README.md")?;
     fs::write(&guide, installed_guide(&readme)?).context("writing the installed usage guide")?;
     set_mode(&guide, 0o644)?;
@@ -424,12 +424,12 @@ mod tests {
         assert_eq!(
             local,
             [
-                "../../rustiflow/config.toml.example",
-                "../../rustiflow/environment.example",
+                "../../darkflow/config.toml.example",
+                "../../darkflow/environment.example",
                 "LICENSE",
             ]
         );
-        assert!(guide.contains("rustiflow -f rustiflow pcap"));
+        assert!(guide.contains("darkflow -f rustiflow pcap"));
         assert!(guide.contains("## Flow semantics"));
         assert!(!guide.contains("cargo build"));
     }

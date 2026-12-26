@@ -168,6 +168,7 @@ mod tests {
         assert_eq!(features.protocol, ip_protocol::TCP);
         assert_eq!(features.source_port, 12345);
         assert_eq!(features.destination_port, 443);
+        assert_eq!(features.ip_flags, 2, "IPv6 without a Fragment header sets the no-fragment bit");
     }
 
     #[test]
@@ -195,6 +196,7 @@ mod tests {
     fn ipv6_fragment_extension_is_skipped_before_udp_parse() {
         let mut payload = vec![0_u8; 8 + 8];
         payload[0] = ip_protocol::UDP;
+        payload[3] = 1; // More-fragments flag in the IPv6 Fragment header.
         payload[8..10].copy_from_slice(&5353_u16.to_be_bytes());
         payload[10..12].copy_from_slice(&53_u16.to_be_bytes());
         payload[12..14].copy_from_slice(&8_u16.to_be_bytes());
@@ -205,6 +207,7 @@ mod tests {
         assert_eq!(features.protocol, ip_protocol::UDP);
         assert_eq!(features.source_port, 5353);
         assert_eq!(features.destination_port, 53);
+        assert_eq!(features.ip_flags, 1, "IPv6 Fragment header carries the MF bit");
     }
 
     #[test]

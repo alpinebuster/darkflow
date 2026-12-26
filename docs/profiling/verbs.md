@@ -14,13 +14,13 @@ access, locked memory limits and `hw_counters/out_of_buffer`.
 Choose a fresh output path and 1–32 queues.
 
 ```bash
-cargo build --locked --release -p rustiflow --features verbs-ingress
-sudo -n env RUSTIFLOW_REALTIME_STATS=bounded \
-  RUST_LOG=info target/release/rustiflow --threads "$QUEUES" -f rustiflow \
+cargo build --locked --release -p darkflow --features verbs-ingress
+sudo -n env DARKFLOW_REALTIME_STATS=bounded \
+  RUST_LOG=info target/release/darkflow --threads "$QUEUES" -f rustiflow \
   --export-path "$OUT" realtime "$RX" --backend verbs
 ```
 
-The legacy `RUSTIFLOW_EXPERIMENT_INGRESS=verbs` selection still requires
+The legacy `DARKFLOW_EXPERIMENT_INGRESS=verbs` selection still requires
 `--ingress-only`. Clear this variable before selecting `--backend tc`.
 Conflicting selections fail before output opens. After startup, a periodic
 check of the carrier transition count, interface index, MTU and MAC fails
@@ -28,13 +28,13 @@ the run if any change. Restart capture after a link failure.
 
 Each queue busy-polls one of the first allowed logical CPUs. Choose
 affinity with `taskset`. Each registers 32768 buffers of MTU + 18 rounded
-up to 256 bytes, or 48 MiB at MTU 1500. `RUSTIFLOW_VERBS_RESERVE_PER_QUEUE`
+up to 256 bytes, or 48 MiB at MTU 1500. `DARKFLOW_VERBS_RESERVE_PER_QUEUE`
 defaults to 4096 initial flow entries.
 
 ## Independent domains
 
 ```bash
-sudo -n env RUST_LOG=info target/release/rustiflow -f rustiflow \
+sudo -n env RUST_LOG=info target/release/darkflow -f rustiflow \
   --threads 16 -o csv --header --export-path run1 realtime \
   --backend verbs --domain independent "$RX0" "$RX1"
 ```
@@ -55,7 +55,7 @@ buffer miss returns nonzero. Discard partial groups.
 ## Multi-packet receive queues
 
 On coherent x86-64 with mlx5 striding RQ support, try
-`RUSTIFLOW_VERBS_STRIDING=1048576x64`. Use power-of-two counts from 32768
+`DARKFLOW_VERBS_STRIDING=1048576x64`. Use power-of-two counts from 32768
 through 2097152 for 64-byte strides or 1048576 for 256-byte strides.
 Budget separately for completions and flow state. Unsupported layouts
 fail at startup. Exclude filler completions. Recycle a block only after
@@ -66,7 +66,7 @@ releasing all frames, including reordered packets.
 * Symmetric Toeplitz hashing includes ports for IPv4 TCP and UDP.
   Address-only hashing can overload one queue. Verify both directions.
   IPv4 fragments can bypass protocol steering, including initial fragments.
-  Use a pcap containing them. RustiFlow does no reassembly.
+  Use a pcap containing them. DarkFlow does no reassembly.
 * The pcap decoder skips unsupported traffic. TCP payload collection stays
   off. Hardware timestamps use a fixed startup offset to UTC. Watch for drift.
 * Stop sending and allow delivery before Ctrl-C removes steering, drains
@@ -83,7 +83,7 @@ deferred work and export separately.
 
 ## Closely spaced packets
 
-`RUSTIFLOW_VERBS_REORDER_NS` accepts 0 (off) through 1000000. Each queue
+`DARKFLOW_VERBS_REORDER_NS` accepts 0 (off) through 1000000. Each queue
 retains up to 64 frames between polls and preserves completion order for
 ties. Hardware timestamps can regress within a flow. Sorting can change
 packet order. Compare delay, `late` arrivals and `forced` early releases.

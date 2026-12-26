@@ -445,7 +445,7 @@ fn incomplete_record_fails_after_finishing_the_valid_prefix() {
         let mut partial = valid.clone();
         partial.extend_from_slice(fragment);
         fs::write(dir.path().join("partial.pcap"), partial).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_rustiflow"))
+        let result = Command::new(env!("CARGO_BIN_EXE_darkflow"))
             .current_dir(dir.path())
             .env_remove("RUST_LOG")
             .args(["-f", "rustiflow", "pcap", "partial.pcap"])

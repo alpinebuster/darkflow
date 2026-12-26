@@ -2,7 +2,7 @@
 """Pipe raw tagged TX JSON through this filter into identity_rx after ready.
 
 Use isolated, preflighted links only. See docs/ethernet-gauntlet.md.
-Build with cc -O3 -march=native -pthread -Irustiflow/src/realtime/verbs
+Build with cc -O3 -march=native -pthread -Idarkflow/src/realtime/verbs
 scripts/ethernet/identity_rx.c -libverbs -lmlx5 -o identity_rx (one line).
 Run identity_rx without arguments for its interface. Supply raw per-worker
 counts before calibrate.py replaces them with digests. Exit 4 signals a mismatch.

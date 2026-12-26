@@ -87,12 +87,8 @@ case $mode in
             >"$out/hotspots.txt"
         ;;
     notify)
-<<<<<<< HEAD
         # Count epoll callbacks for DarkFlow event-map fds on the sender CPU.
         # Check the file operations before interpreting private_data as a map.
-=======
-        # Verify f_op before casting private_data.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
         probe='
         fentry:ep_poll_callback /cpu == 4/ {
             $entry = (struct eppoll_entry *)((uint64)args.wait - (uint64)offsetof(struct eppoll_entry, wait));

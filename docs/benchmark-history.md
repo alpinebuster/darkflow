@@ -19,7 +19,7 @@ Allow iperf3 TCP control and UDP data. Use fixed sizes. `--send-to-peer`
 reverses traffic and captures both directions locally.
 
 Keep the database and sibling `runs/` together and private. They include
-`RUSTIFLOW_*` settings. Link runs with `--reference UUID`. Use
+`DARKFLOW_*` settings. Link runs with `--reference UUID`. Use
 `compare REFERENCE CANDIDATE` for matched completed trials, check failures
 and delivered rates separately, then `assess UUID VERDICT NOTE`. Exclude
 cumulative snapshots. Basic CSV lacks packet counts.

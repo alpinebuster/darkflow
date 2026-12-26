@@ -1,5 +1,5 @@
-#ifndef RUSTIFLOW_STREAM_PACKET_H
-#define RUSTIFLOW_STREAM_PACKET_H
+#ifndef DARKFLOW_STREAM_PACKET_H
+#define DARKFLOW_STREAM_PACKET_H
 
 #include <arpa/inet.h>
 #include <endian.h>

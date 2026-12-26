@@ -87,7 +87,7 @@ impl EbpfEventIpv4 {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<EbpfEventIpv4>() == 40);
+const _: () = assert!(core::mem::size_of::<EbpfEventIpv4>() == 48);
 
 /// Same byte order as [`EbpfEventIpv4`]. Padding preserves the shared ABI size.
 #[repr(C, packed)]

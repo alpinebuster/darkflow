@@ -391,9 +391,9 @@ def sender_lock(case, root=Path("/run")):
             lock = stack.enter_context((root / name).open("a"))
             fcntl.flock(lock, mode | fcntl.LOCK_NB)
 
-        acquire("rustiflow-pktgen.lock", fcntl.LOCK_SH if verbs else fcntl.LOCK_EX)
+        acquire("darkflow-pktgen.lock", fcntl.LOCK_SH if verbs else fcntl.LOCK_EX)
         if verbs:
-            acquire(f"rustiflow-verbs-{interface}.lock", fcntl.LOCK_EX)
+            acquire(f"darkflow-verbs-{interface}.lock", fcntl.LOCK_EX)
         yield
 
 

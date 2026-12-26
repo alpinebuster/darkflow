@@ -10,7 +10,7 @@ const FIXTURE: &str = concat!(
 );
 
 fn run(dir: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rustiflow"))
+    Command::new(env!("CARGO_BIN_EXE_darkflow"))
         .current_dir(dir)
         .args(["-c", "settings.toml", "pcap", FIXTURE])
         .output()

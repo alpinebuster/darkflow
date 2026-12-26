@@ -16,7 +16,7 @@
 enum { BATCH = 32, DEPTH = 1024, MAX_WORKERS = 32, MAX_SECONDS = 3600, MAX_PPS = 1200000000 };
 _Static_assert((uint64_t)MAX_PPS * MAX_SECONDS + MAX_WORKERS * BATCH <=
                (UINT64_C(1) << TAG_ORDINAL_BITS), "fixed UDP tags must cover the entire run");
-#ifdef RUSTIFLOW_EMPW
+#ifdef DARKFLOW_EMPW
 #include "empw.h"
 #else
 enum { FRAMES_PER_WQE = 1 };

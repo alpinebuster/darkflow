@@ -1,12 +1,11 @@
 # Tier 1 development and profiling
 
-Run from the RustiFlow root on Linux. Alternate matched builds after warmup.
+Run from the DarkFlow root on Linux. Alternate matched builds after warmup.
 Set `CAPTURE` to a CPU list accepted by `taskset -c`.
 Record revision, toolchain, affinity, workers, input hash, network settings,
 format, counts, CPU time, memory and spread. Keep failed runs. Verify closed
 files independently. Use [Tier 2](../ethernet-gauntlet.md) for wire rates.
 
-<<<<<<< HEAD
 ## Hardware inventory and capture accounting
 
 Run `python3 docs/profiling/nic_inventory.py INTERFACE` in the capture
@@ -350,14 +349,10 @@ elapsed time.
 ## Baseline workflow
 
 Run from the repository root. Pin timings to one set of physical cores (on nuccore, CPUs 0–5 are its six P-cores). Use the same Rust toolchains, packet counts, flow counts, worker counts, and output destination for before/after comparisons. The scripts are Bash and take an output directory and a pcap path.
-=======
-## Offline files
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ```bash
 cargo xtask ebpf-ipv4 --release
 cargo xtask ebpf-ipv6 --release
-<<<<<<< HEAD
 cargo build --locked --profile profiling -p darkflow
 
 mkdir -p target/profile-baseline
@@ -373,22 +368,6 @@ The profiling scripts default to Parquet. Set `DARKFLOW_PROFILE_FORMAT=csv` to
 reproduce the historical CSV runs. Set `DARKFLOW_PROFILE_BIN` to an absolute
 path to compare an archived executable. Pass these variables through `sudo env`
 when running the live harness.
-=======
-cargo build --locked --profile profiling -p rustiflow
-mkdir -p report/profiling
-out=$(mktemp -d "$PWD/report/profiling/run.XXXXXXXX")
-d=docs/profiling
-python3 "$d/generate_pcap.py" "$out/test.pcap" --payload-seed 58291
-sha256sum "$out/test.pcap"
-taskset -c "$CAPTURE" target/profiling/rustiflow -f rustiflow \
-  --export-path "$out/flows.parquet" pcap "$out/test.pcap"
-```
-
-Time the full process for two million dual-stack UDP packets across
-10000 flows. Preload for warm reads. For cold reads, sync the input
-then request `POSIX_FADV_DONTNEED` on that file. Check actual block reads.
-Compare `io-uring-prefetch` on regular files of at least 256 MiB.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ## Userspace replay
 
@@ -432,7 +411,7 @@ Use `--split-tc` on snapshots for the per-CPU ingress maps.
 mkdir -p target/accounting
 cc -O2 "$a/read_maps.c" -lbpf -o target/accounting/read_maps
 clang -O2 -g -target bpf -c "$a/shape.bpf.c" -o target/accounting/shape.bpf.o
-cargo build --locked --profile profiling -p rustiflow --example read_export
+cargo build --locked --profile profiling -p darkflow --example read_export
 sudo "$a/topology.sh" python3 -B "$a/run.py" maps "maps-$(date -u +%Y%m%dT%H%M%SZ)" --reps 0
 ```
 
@@ -446,7 +425,7 @@ inside an isolated container. Install a C compiler and select disjoint
 `SEND` and `CAPTURE` CPU sets, keeping SMT siblings together.
 
 ```bash
-cargo build --locked --release -p rustiflow
+cargo build --locked --release -p darkflow
 uv run --no-project --with duckdb python -B "$d/veth_throughput.py" \
   --objects target/bpfel-unknown-none/release --senders 2 --sender-cpus "$SEND" \
   --capture-cpus "$CAPTURE" --passes 504 --mixed --frame-bytes 1514 "$out/live.parquet"
@@ -481,7 +460,6 @@ rustc --edition=2021 -L "dependency=$deps" --extern "parquet=$(find "$deps" \
   -maxdepth 1 -name 'libparquet-*.rlib')" "$d/check_ring_parquet.rs" -o "$out/check"
 "$out/check" shutdown "$out/control" "$out/backlog"
 ```
-<<<<<<< HEAD
 
 ## Additional profiles and compact records
 
@@ -548,5 +526,3 @@ python docs/profiling/export_tail.py --matrix --runs 8 target/profiling/darkflow
 The output directory contains the final regular files and all repetitions in
 `writer-matrix.csv`. Use `command_s` for whole-command offline timing and
 `replay_s` for replay timing including file close.
-=======
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3

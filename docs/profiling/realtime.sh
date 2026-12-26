@@ -137,11 +137,7 @@ sysctl -qw kernel.bpf_stats_enabled=1
 for family in ipv4 ipv6; do
     prefix="$out/instrumented-$family"
     start_capture "$prefix"
-<<<<<<< HEAD
     # DarkFlow attaches IPv4 first, then IPv6. tc lists in reverse priority order.
-=======
-    # Here tc lists IPv6 before IPv4.
->>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
     mapfile -t ids < <(sed -nE 's/.* id ([0-9]+) .*/\1/p' "$prefix.tc")
     [[ ${#ids[@]} == 2 ]]
     first_program=$(grep -F 'Attached IPv4 tc classifier' "$prefix.capture")

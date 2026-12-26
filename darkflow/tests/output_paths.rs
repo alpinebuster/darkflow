@@ -7,7 +7,7 @@ use std::{
 const FIXTURE: &[u8] = include_bytes!("data/nmap_udp_version.pcap");
 
 fn run(dir: &Path, path: &str, format: &str, threads: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rustiflow"))
+    Command::new(env!("CARGO_BIN_EXE_darkflow"))
         .current_dir(dir)
         .args([
             "-f",
@@ -89,7 +89,7 @@ fn configured_output_cannot_replace_the_settings_file() {
     fs::write(&config, settings).unwrap();
     fs::hard_link(&config, dir.path().join("alias")).unwrap();
     fs::write(dir.path().join("in.pcap"), FIXTURE).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_rustiflow"))
+    let result = Command::new(env!("CARGO_BIN_EXE_darkflow"))
         .current_dir(dir.path())
         .args(["-c", "settings.toml", "pcap", "in.pcap"])
         .output()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the capture-format fixtures in rustiflow/tests/data/."""
+"""Generate the capture-format fixtures in darkflow/tests/data/."""
 
 import argparse
 import struct

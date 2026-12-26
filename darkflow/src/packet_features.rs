@@ -1,6 +1,4 @@
-#[cfg(target_os = "linux")]
-use std::net::Ipv6Addr;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use common::{
     ip_protocol,
@@ -23,23 +21,6 @@ pub const URG_FLAG: u8 = 0b00100000;
 pub const ECE_FLAG: u8 = 0b01000000;
 pub const CWR_FLAG: u8 = 0b10000000;
 
-#[derive(Clone, Copy)]
-pub(crate) enum ApplicationProtocol {
-    Http,
-    Ftp,
-}
-
-impl ApplicationProtocol {
-    pub(crate) fn from_ports(source: u16, destination: u16) -> Option<Self> {
-        [destination, source]
-            .into_iter()
-            .find_map(|port| match port {
-                80 | 8000 | 8080 => Some(Self::Http),
-                21 => Some(Self::Ftp),
-                _ => None,
-            })
-    }
-}
 
 impl Default for PacketFeatures {
     fn default() -> Self {
@@ -60,6 +41,7 @@ impl Default for PacketFeatures {
             icmp_code: None,
             flags: 0,
             ttl: 0,
+            ip_flags: 0,
             uncaptured_syn_bytes: 0,
             tcp_payload: None,
         }
@@ -121,6 +103,7 @@ impl PacketFeatures {
             },
             flags: event.combined_flags,
             ttl: event.ttl,
+            ip_flags: event.ip_flags,
             uncaptured_syn_bytes: 0,
             tcp_payload: None,
         }
@@ -153,6 +136,7 @@ impl PacketFeatures {
             },
             flags: event.combined_flags,
             ttl: event.ttl,
+            ip_flags: event.ip_flags,
             uncaptured_syn_bytes: 0,
             tcp_payload: None,
         }
@@ -210,7 +194,7 @@ impl PacketFeatures {
         let (header, rest) = Ipv6Header::ref_from_prefix(packet).ok()?;
         let declared_length = header.payload_length.get();
         let ip_payload = &rest[..rest.len().min(usize::from(declared_length))];
-        let (protocol, payload, ip_flags) =
+        let (protocol, payload, ip_flags, fragmented) =
             skip_ipv6_extension_headers(header.next_header, ip_payload)?;
         let transport_length = if !fragmented {
             usize::from(declared_length).checked_sub(ip_payload.len() - payload.len())
@@ -254,25 +238,31 @@ fn monotonic_ns_to_epoch_us(timestamp_ns: u64, realtime_offset_us: i64) -> i64 {
     realtime_offset_us + (timestamp_ns / 1_000) as i64
 }
 
-fn skip_ipv6_extension_headers(mut next_header: u8, mut payload: &[u8]) -> Option<(u8, &[u8], u8)> {
+fn skip_ipv6_extension_headers(
+    mut next_header: u8,
+    mut payload: &[u8],
+) -> Option<(u8, &[u8], u8, bool)> {
     const MAX_EXTENSION_HEADERS: usize = 8;
+    // For IPv6, bit 1 denotes the absence of a Fragment header.
     let mut ip_flags = 2;
+    let mut fragmented = false;
 
     for _ in 0..MAX_EXTENSION_HEADERS {
         let Some(extension) = Ipv6Extension::from_next_header(next_header) else {
-            return Some((next_header, payload, ip_flags));
+            return Some((next_header, payload, ip_flags, fragmented));
         };
         let prefix = *payload.first_chunk::<4>()?;
         let header_len = extension.header_length(prefix)?;
         if matches!(extension, Ipv6Extension::Fragment) {
             ip_flags = (ip_flags | prefix[3]) & 1;
+            fragmented |= prefix[3] & 1 != 0;
         }
 
         next_header = prefix[0];
         payload = payload.get(header_len..)?;
     }
 
-    Some((next_header, payload, ip_flags))
+    Some((next_header, payload, ip_flags, fragmented))
 }
 
 #[inline(always)]
@@ -307,7 +297,7 @@ fn extract_packet_features_transport(
                     }
                     features.data_length = length as u16;
                     if length <= 16 * 1024
-                        && ApplicationProtocol::from_ports(
+                        && crate::flows::features::application::ApplicationProtocol::from_ports(
                             features.source_port,
                             features.destination_port,
                         )

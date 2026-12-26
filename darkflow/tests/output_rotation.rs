@@ -10,7 +10,7 @@ const FIXTURE: &str = concat!(
 );
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rustiflow"))
+    Command::new(env!("CARGO_BIN_EXE_darkflow"))
         .current_dir(dir)
         .args(args)
         .args(["pcap", FIXTURE])

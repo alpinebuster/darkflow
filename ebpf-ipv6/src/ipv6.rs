@@ -45,7 +45,9 @@ fn skip_ipv6_ext_headers(
     ctx: &impl PacketContext,
     mut next_hdr: u8,
     mut offset: usize,
-) -> Result<(u8, usize), ()> {
+) -> Result<(u8, usize, u8), ()> {
+    // Bit 1 means no Fragment header; bit 0 mirrors the IPv4 MF flag.
+    let mut ip_flags = 2;
     for _ in 0..MAX_EXT_HEADERS {
         let Some(extension) = Ipv6Extension::from_next_header(next_hdr) else {
             break;
@@ -68,9 +70,14 @@ pub(crate) fn process_packet(ctx: &impl PacketContext) -> Result<(), ()> {
     let network_offset = size_of::<EthernetHeader>();
     let ipv6hdr = ctx.load_header::<Ipv6Header>(network_offset)?;
     let payload_offset = network_offset + size_of::<Ipv6Header>();
-    let (final_proto, offset_after_ext) =
+    let (final_proto, offset_after_ext, ip_flags) =
         skip_ipv6_ext_headers(ctx, ipv6hdr.next_header, payload_offset)?;
-    let packet_info = PacketInfo::new(&ipv6hdr, final_proto, offset_after_ext - payload_offset)?;
+    let packet_info = PacketInfo::new(
+        &ipv6hdr,
+        final_proto,
+        offset_after_ext - payload_offset,
+        ip_flags,
+    )?;
 
     match final_proto {
         ip_protocol::TCP => {
@@ -202,7 +209,12 @@ struct PacketInfo {
 }
 
 impl PacketInfo {
-    fn new(ipv6hdr: &Ipv6Header, protocol: u8, extension_length: usize) -> Result<Self, ()> {
+    fn new(
+        ipv6hdr: &Ipv6Header,
+        protocol: u8,
+        extension_length: usize,
+        ip_flags: u8,
+    ) -> Result<Self, ()> {
         Ok(Self {
             ipv6_source: u128::from_ne_bytes(ipv6hdr.source),
             ipv6_destination: u128::from_ne_bytes(ipv6hdr.destination),

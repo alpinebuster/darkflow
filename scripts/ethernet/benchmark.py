@@ -1009,7 +1009,7 @@ def parse_args(argv):
                          help="repeat --prime this many seconds into each live sender command")
     refresh.add_argument("--refresh-prime-every", type=int, metavar="SECONDS",
                          help="repeat --prime at this interval during each live sender command")
-    parser.add_argument("--binary", default="rustiflow", help="executable in the receiver workdir")
+    parser.add_argument("--binary", default="darkflow", help="executable in the receiver workdir")
     parser.add_argument("--duplex", action="store_true", help="send concurrently in both directions")
     parser.add_argument("--verbs-flows", type=int,
                         help=f"use verbs TX with 1–{MAX_VERBS_FLOWS} randomized tuples")

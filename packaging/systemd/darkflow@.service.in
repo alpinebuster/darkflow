@@ -1,6 +1,6 @@
-# Copy config.toml.example to /etc/rustiflow/<interface>.toml.
-# Optional overrides in /etc/rustiflow/<interface>.env.
-# Archive prior outputs in /var/lib/rustiflow/<interface>/ before restarting.
+# Copy config.toml.example to /etc/darkflow/<interface>.toml.
+# Optional overrides in /etc/darkflow/<interface>.env.
+# Archive prior outputs in /var/lib/darkflow/<interface>/ before restarting.
 
 [Unit]
 Description=DarkFlow realtime flow extraction on %i
@@ -20,10 +20,10 @@ ConfigurationDirectoryMode=0755
 StateDirectory=darkflow/%i
 WorkingDirectory=%S/darkflow/%i
 
-ExecStartPre=test -r /etc/rustiflow/%i.toml
-ExecStartPre=test -r @LIBDIR@/rustiflow/rustiflow-ebpf-ipv4
-ExecStartPre=test -r @LIBDIR@/rustiflow/rustiflow-ebpf-ipv6
-ExecStart=@BINDIR@/rustiflow --config-file /etc/rustiflow/%i.toml realtime $RUSTIFLOW_REALTIME_ARGS %i
+ExecStartPre=test -r /etc/darkflow/%i.toml
+ExecStartPre=test -r @LIBDIR@/darkflow/darkflow-ebpf-ipv4
+ExecStartPre=test -r @LIBDIR@/darkflow/darkflow-ebpf-ipv6
+ExecStart=@BINDIR@/darkflow --config-file /etc/darkflow/%i.toml realtime $DARKFLOW_REALTIME_ARGS %i
 
 # Realtime capture flushes open flows and the output writer only on SIGINT.
 KillSignal=SIGINT

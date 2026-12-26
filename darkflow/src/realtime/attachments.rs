@@ -20,7 +20,7 @@ use super::{
     queue_label,
 };
 
-pub(super) const EXPERIMENT_ENV: &str = "RUSTIFLOW_EXPERIMENT_INGRESS";
+pub(super) const EXPERIMENT_ENV: &str = "DARKFLOW_EXPERIMENT_INGRESS";
 
 pub(super) enum Ingress {
     SplitTc,

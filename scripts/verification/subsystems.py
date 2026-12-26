@@ -36,9 +36,9 @@ def build(features):
         "--locked",
         "--no-run",
         "-p",
-        "rustiflow",
+        "darkflow",
         "--bin",
-        "rustiflow",
+        "darkflow",
         "--message-format=json-render-diagnostics",
     ]
     if features:

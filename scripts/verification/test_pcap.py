@@ -1,6 +1,6 @@
 """Run after cargo build with python3 -B -m unittest scripts.verification.test_pcap.
 
-RUSTIFLOW_BIN selects another build. Installing DuckDB enables independent Parquet readback.
+DARKFLOW_BIN selects another build. Installing DuckDB enables independent Parquet readback.
 """
 
 import csv
@@ -30,7 +30,7 @@ from scripts.verification.traffic import (
     capture,
 )
 
-BINARY = Path(os.environ.get("RUSTIFLOW_BIN", "target/debug/rustiflow")).resolve()
+BINARY = Path(os.environ.get("DARKFLOW_BIN", "target/debug/darkflow")).resolve()
 NORMAL = "TCP Normal Termination"
 RESET = "TCP Reset"
 

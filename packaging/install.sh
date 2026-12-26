@@ -75,15 +75,15 @@ place() {
     installed="$installed $3"
 }
 
-place 0755 "$bundle/bin/rustiflow" bin/rustiflow
-place 0644 "$bundle/lib/rustiflow/rustiflow-ebpf-ipv4" lib/rustiflow/rustiflow-ebpf-ipv4
-place 0644 "$bundle/lib/rustiflow/rustiflow-ebpf-ipv6" lib/rustiflow/rustiflow-ebpf-ipv6
-place 0644 "$bundle/share/rustiflow/config.toml.example" share/rustiflow/config.toml.example
-place 0644 "$bundle/share/rustiflow/environment.example" share/rustiflow/environment.example
-place 0644 "$bundle/MANIFEST" share/rustiflow/MANIFEST
+place 0755 "$bundle/bin/darkflow" bin/darkflow
+place 0644 "$bundle/lib/darkflow/darkflow-ebpf-ipv4" lib/darkflow/darkflow-ebpf-ipv4
+place 0644 "$bundle/lib/darkflow/darkflow-ebpf-ipv6" lib/darkflow/darkflow-ebpf-ipv6
+place 0644 "$bundle/share/darkflow/config.toml.example" share/darkflow/config.toml.example
+place 0644 "$bundle/share/darkflow/environment.example" share/darkflow/environment.example
+place 0644 "$bundle/MANIFEST" share/darkflow/MANIFEST
 # Distributions can compress or omit share/doc after installation.
-install_file 0644 "$bundle/share/doc/rustiflow/LICENSE" share/doc/rustiflow/LICENSE
-install_file 0644 "$bundle/share/doc/rustiflow/README.md" share/doc/rustiflow/README.md
+install_file 0644 "$bundle/share/doc/darkflow/LICENSE" share/doc/darkflow/LICENSE
+install_file 0644 "$bundle/share/doc/darkflow/README.md" share/doc/darkflow/README.md
 
 unit=$(mktemp)
 trap 'rm -f -- "$unit"' EXIT
@@ -99,14 +99,14 @@ mv -f -- "$root/share/darkflow/INSTALLED.sha256.tmp.$$" "$root/share/darkflow/IN
 version=$(sed -n 's/^version=//p' "$bundle/MANIFEST")
 echo "Installed DarkFlow $version into $root"
 if [ -z "$destdir" ]; then
-    echo "Run \"$prefix/bin/rustiflow\" --help or read $prefix/share/doc/rustiflow/README.md"
+    echo "Run \"$prefix/bin/darkflow\" --help or read $prefix/share/doc/darkflow/README.md"
     case $prefix in
         /usr|/usr/local) ;;
         *) exit 0 ;;
     esac
     cat <<EOF
 For systemd, replace eth0 with your capture interface and review the settings before starting.
-  sudo install -D -m 0644 $prefix/share/rustiflow/config.toml.example /etc/rustiflow/eth0.toml
+  sudo install -D -m 0644 $prefix/share/darkflow/config.toml.example /etc/darkflow/eth0.toml
   sudo systemctl daemon-reload
   sudo systemctl enable --now darkflow@eth0.service
 EOF

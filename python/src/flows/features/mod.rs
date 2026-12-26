@@ -1,3 +1,5 @@
+#[path = "../../../../darkflow/src/flows/features/application.rs"]
+pub mod application;
 #[path = "../../../../darkflow/src/flows/features/connection_history.rs"]
 pub mod connection_history;
 #[path = "../../../../darkflow/src/flows/features/packet_sequence.rs"]

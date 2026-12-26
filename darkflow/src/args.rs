@@ -343,13 +343,21 @@ pub enum FlowType {
     /// Full set (203 columns)
     Rustiflow,
 
+    /// DarkFlow sequence-oriented feature set
+    #[value(name = "darkflow")]
+    Darkflow,
+
+    /// LexNetFlow sequence-oriented feature set
+    #[value(name = "lexnetflow")]
+    Lexnetflow,
+
     /// User-defined schema
     Custom,
 }
 
 impl FlowType {
     /// Configuration UI order
-    pub const ALL: [FlowType; 7] = [
+    pub const ALL: [FlowType; 9] = [
         FlowType::Basic,
         FlowType::CIC,
         FlowType::CIDDS,
@@ -432,7 +440,7 @@ mod tests {
 
     fn parse_capture_command(args: &[&str]) -> Commands {
         let cli = Cli::from_args(
-            ["rustiflow", "-f", "basic", "-o", "print"]
+            ["darkflow", "-f", "basic", "-o", "print"]
                 .iter()
                 .chain(args),
         )
@@ -538,7 +546,11 @@ mod tests {
             .collect();
 
         assert_eq!(tui_names, cli_names);
+        assert_eq!(FlowType::Rustiflow.name(), "rustiflow");
+        assert_eq!(FlowType::Darkflow.name(), "darkflow");
+        assert_eq!(FlowType::Lexnetflow.name(), "lexnetflow");
     }
+
     #[test]
     fn configuration_cannot_silently_discard_cli_settings() {
         for option in [
@@ -588,7 +600,7 @@ mod tests {
 
     #[test]
     fn inspect_takes_only_selection_and_display_options() {
-        let cli = Cli::from_args(["rustiflow", "inspect", "p1", "--json", "p0"]).unwrap();
+        let cli = Cli::from_args(["darkflow", "inspect", "p1", "--json", "p0"]).unwrap();
         let CliCommand::Inspect { interfaces, json } = cli.command else {
             panic!("expected inspection")
         };
@@ -602,7 +614,7 @@ mod tests {
             vec!["--header"],
             vec!["-f", "basic"],
         ] {
-            let args = ["rustiflow"].into_iter().chain(flag).chain(["inspect"]);
+            let args = ["darkflow"].into_iter().chain(flag).chain(["inspect"]);
             assert_eq!(
                 Cli::from_args(args).unwrap_err().kind(),
                 ErrorKind::ArgumentConflict

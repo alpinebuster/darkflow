@@ -5,15 +5,15 @@ use anyhow::bail;
 pub(super) const INGRESS_EXPERIMENT_OBJECT: &str = "darkflow-ebpf-ingress-experiment";
 
 /// Search only this directory when set, even if the embedded object exists.
-pub const EBPF_DIR_ENV: &str = "RUSTIFLOW_EBPF_DIR";
+pub const EBPF_DIR_ENV: &str = "DARKFLOW_EBPF_DIR";
 
-const INSTALLED_SUBDIR: &str = "lib/rustiflow";
+const INSTALLED_SUBDIR: &str = "lib/darkflow";
 
 const EBPF_TARGET: &str = "bpfel-unknown-none";
 
 #[cfg(embedded_ebpf)]
 pub(super) fn embedded(program: &str) -> Option<&'static [u8]> {
-    if std::env::var_os(EBPF_DIR_ENV).is_some() {
+    if configured_ebpf_dir().is_some() {
         return None;
     }
     match program {
@@ -92,6 +92,11 @@ fn ebpf_search_dirs(
     let development = development_target_dir.join(EBPF_TARGET).join(profile);
 
     installed.into_iter().chain([development]).collect()
+}
+
+
+fn configured_ebpf_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os(EBPF_DIR_ENV)
 }
 
 fn development_target_dir() -> PathBuf {

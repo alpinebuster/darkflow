@@ -1,3 +1,6 @@
+// Keep this path explicit: this file is also imported by the standalone
+// Python binding with `#[path]`, where implicit child-module lookup differs.
+#[path = "application/http.rs"]
 mod http;
 
 use crate::packet_features::{PacketFeatures, SYN_FLAG};

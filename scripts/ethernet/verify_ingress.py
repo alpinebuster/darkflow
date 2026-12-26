@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 """Compare pcap, TC and verbs on an isolated, directly connected test link."""
 import argparse
-import csv
 import ipaddress
-from pathlib import Path
 import struct
-from struct import pack
 import subprocess
+import sys
 import time
+from pathlib import Path
+from struct import pack
 
-from benchmark import capture, parse_args, prepare, query, write_json
-
-# Time fields depend on the clock and the actual spacing on the cable.
-TIMED = ("timestamp", "duration", "iat_", "active_", "idle_", "rate_s", "bytes_s", "packets_s")
+TRACE_EPOCH = 1797510000
 # TC can observe opposite directions on different NAPI queues. Leave
 # enough time for each low-rate packet to reach the hook before its reply.
 SPACING_US = 20_000
@@ -35,6 +32,16 @@ def checksum(data):
     while total >> 16:
         total = (total & 65535) + (total >> 16)
     return 65535 - total
+
+
+def warmup_frame(tx_mac, rx_mac):
+    """Match the UDP generator's IP pair without using a measured port."""
+    ethernet = bytes.fromhex((rx_mac + tx_mac).replace(":", ""))
+    ip = pack("!BBHHHBBHII", 69, 0, 46, 0, 0, 64, 17, 0, 0xc6120001, 0xc6130001)
+    ip = ip[:10] + pack("!H", checksum(ip)) + ip[12:]
+    data = pack("!HHHH", 10, 9001, 26, 0) + b"RustiFlow_warmup_1"
+    check = checksum(ip[12:] + pack("!BBH", 0, 17, len(data)) + data) or 65535
+    return ethernet + pack("!H", 0x0800) + ip + data[:6] + pack("!H", check) + data[8:]
 
 
 def transport(version, proto, index, reverse):
@@ -82,35 +89,36 @@ def write_trace(path, packets):
     with path.open("xb") as stream:
         stream.write(pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
         for index, packet in enumerate(packets):
-            stream.write(pack("<IIII", 1797510000, index * SPACING_US, len(packet), len(packet)))
+            stream.write(pack("<IIII", TRACE_EPOCH, index * SPACING_US, len(packet), len(packet)))
             stream.write(packet)
 
 
-def stable(path):
-    result = {}
-    with path.open() as stream:
-        rows = csv.DictReader(stream)
-        for row in rows:
-            if not row["source_ip"].startswith(("198.18.25.", "2001:db8:18:")):
-                continue
-            key = row["flow_id"]
-            if key in result:
-                raise ValueError(f"{path} split flow {key}")
-            result[key] = {k: v for k, v in row.items() if not any(w in k for w in TIMED)}
-        return rows.fieldnames, result
+def check_export(path, *, offline):
+    from benchmark import csv_rows
+
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.verification.ingress import check_rows
+
+    check_rows(csv_rows(path, True), start_us=TRACE_EPOCH * 1_000_000,
+               spacing_us=SPACING_US, offline=offline)
 
 
-def verify(case, out, offline):
+def verify(options, out, offline):
+    from benchmark import capture, prepare, query, write_json
+
+    case = prepare(options)
     out.mkdir(parents=True, exist_ok=False)
     packets = list(frames(case["tx_mac"], case["rx_mac"]))
     trace, csv_path = out / "fixture.pcap", out / "pcap.csv"
     write_trace(trace, packets)
     subprocess.run([offline, "-f", "rustiflow", "-o", "csv", "--header", "--export-path",
                     csv_path, "pcap", trace], check=True)
-    header, expected = stable(csv_path)
-    if len(expected) != 6 or sum(int(r["packet_count"]) for r in expected.values()) != 20:
-        raise ValueError("unexpected offline packet or flow counts")
+    check_export(csv_path, offline=True)
     for mode, queues in [("tc", None), ("verbs", case["verbs_queues"])]:
+        if prepare(options) != case:
+            raise RuntimeError("link, isolation or CPU selection changed before fixture")
         with capture(dict(case, verbs_queues=queues)) as metrics:
             query(case["sender"], "sudo", "-n", "python3", "-c", SEND, case["tx"],
                   str(SPACING_US), *[p.hex() for p in packets])
@@ -119,20 +127,13 @@ def verify(case, out, offline):
         path = out / f"{mode}.csv"
         path.write_text(query(case["receiver"], "sudo", "-n", "cat",
                               metrics["remote_dir"] + "/flows.csv"))
-        columns, actual = stable(path)
-        if columns != header:
-            raise ValueError(f"{mode} has different columns")
-        if actual.keys() != expected.keys():
-            raise ValueError(f"{mode} differs on {actual.keys() ^ expected.keys()}")
-        for key, fields in expected.items():
-            differing = [k for k, v in fields.items() if actual[key][k] != v]
-            if differing:
-                raise ValueError(f"{mode} disagrees with pcap for {key} in {differing}")
-        print(f"{mode} matched {len(expected)} flows and {len(next(iter(expected.values())))} "
-              f"stable fields out of {len(header)} columns")
+        check_export(path, offline=False)
+        print(f"{mode} matched all 203 fields for six flows with consistent live timing")
 
 
 def main():
+    from benchmark import parse_args
+
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("sender", "receiver", "tx", "rx", "workdir", "out"):
         parser.add_argument("--" + option, required=True)
@@ -145,7 +146,7 @@ def main():
     for key, value in vars(args).items():
         if key != "offline":
             options.extend(["--" + key.replace("_", "-"), value])
-    verify(prepare(parse_args(options)), Path(args.out), args.offline)
+    verify(parse_args(options), Path(args.out), args.offline)
 
 
 if __name__ == "__main__":

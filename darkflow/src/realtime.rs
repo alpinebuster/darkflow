@@ -21,11 +21,13 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::args::FlowType;
+use crate::args::{
+    Backend, Domain, ExportConfig, ExportMethodType, FlowType, OutputConfig, RealtimeArgs,
+};
 use crate::debug;
 use crate::flow_tui::launch_packet_tui;
-use crate::output::FlowSink;
-use crate::realtime_mode::{PacketGraphMode, PromiscuousMode};
+use crate::output::{spawn_output_writer, FlowSink};
+use crate::realtime_mode::{packet_graph_mode, PacketGraphMode, PromiscuousMode};
 use crate::{
     flow_key::ShardSelector,
     flow_table::{finish_shard_workers, BatchCanonicalizer, FlowTable},
@@ -45,7 +47,7 @@ use ring_sources::{
 };
 use tokio::sync::watch;
 use tokio::{
-    signal,
+    signal::unix::{signal, SignalKind},
     sync::mpsc::{self, Receiver, Sender},
     task::JoinSet,
     time::MissedTickBehavior,
@@ -157,7 +159,6 @@ enum PipelineMode {
     Replay(FlowType),
 }
 
-/// Queue and batch sizes of the userspace stages behind the event rings.
 struct PipelineSettings {
     shard_batch_size: usize,
     shard_queue_capacity: usize,
@@ -206,8 +207,6 @@ struct ShardBatchSender {
     batch_pool: Option<Arc<BatchPool>>,
 }
 
-/// Spawns one flow-table worker per shard. Each worker exports its remaining
-/// flows once every sender for its shard is dropped.
 fn spawn_shard_workers<T: Flow>(
     shard_count: NonZeroUsize,
     settings: &PipelineSettings,
@@ -254,7 +253,6 @@ fn spawn_shard_workers<T: Flow>(
                     }
                 }
                 debug!("Shard finished processing packets");
-                // Handle flow exporting when the receiver is closed
                 if let Some(timestamp) = last_timestamp {
                     flow_table.export_all_flows(timestamp).await;
                 }
@@ -267,8 +265,6 @@ fn spawn_shard_workers<T: Flow>(
     (shard_senders, workers)
 }
 
-/// A ring has one fixed record layout. Decode it directly into the
-/// batch, with the same length and layout checks for live and replay.
 #[derive(Clone, Copy)]
 enum EventDecoder {
     Ipv4,
@@ -291,9 +287,7 @@ impl EventDecoder {
     }
 }
 
-/// One event source's userspace stage: pick a shard per packet, batch per
-/// shard, and hand batches to the source's own dispatcher task so draining
-/// never waits on a shard queue directly.
+// Each ring dispatches through its own queue so shard backpressure is indirect.
 struct SourceBatcher {
     shard_selector: SourceSelector,
     shard_batch_size: usize,
@@ -315,7 +309,6 @@ enum BatchProgress<F> {
 }
 
 impl SourceBatcher {
-    /// Creates the batcher and spawns its dispatcher into `handle_set`.
     fn new(
         handle_set: &mut JoinSet<anyhow::Result<()>>,
         shard_senders: &[ShardBatchSender],
@@ -347,7 +340,7 @@ impl SourceBatcher {
         }
     }
 
-    /// Decode and queue one event synchronously. Only a full batch can block.
+    /// Only a full batch can block.
     fn push_event(
         &mut self,
         decode: impl FnOnce() -> Option<PacketFeatures>,
@@ -388,7 +381,6 @@ impl SourceBatcher {
         }
     }
 
-    /// Dispatches every partial batch, as a source does when its ring runs empty.
     async fn flush(&mut self) {
         for (shard_index, pending_batch) in self.pending_batches.iter_mut().enumerate() {
             enqueue_shard_batch(
@@ -402,62 +394,136 @@ impl SourceBatcher {
     }
 }
 
-async fn wait_for_stop() -> anyhow::Result<()> {
-    let interrupt = signal::ctrl_c();
-    #[cfg(feature = "gpu-fold")]
-    let interrupt = tokio::select! {
-        result = interrupt => result,
-        () = crate::gpu::failure() => anyhow::bail!("GPU worker unavailable"),
-    };
-    #[cfg(not(feature = "gpu-fold"))]
-    let interrupt = interrupt.await;
-    interrupt.context("waiting for Ctrl-C")
+fn stop_signals() -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        let stopping = async {
+            tokio::select! {
+                signal = interrupt.recv() => signal,
+                signal = terminate.recv() => signal,
+            }
+            .context("stop signal stream closed")
+        };
+        #[cfg(feature = "gpu-fold")]
+        return tokio::select! {
+            result = stopping => result,
+            () = crate::gpu::failure() => anyhow::bail!("GPU worker unavailable"),
+        };
+        #[cfg(not(feature = "gpu-fold"))]
+        stopping.await
+    })
 }
 
-/// Starts the realtime processing of packets on the given interface.
-/// The function will return the number of packets dropped by the eBPF program.
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_realtime<T>(
-    interface: &str,
-    exporter: impl FlowSink<T>,
-    num_threads: u8,
-    active_timeout: u64,
-    idle_timeout: u64,
-    early_export: Option<NonZeroU64>,
-    expiration_check_interval: u64,
-    ingress_only: bool,
-    promiscuous_mode: PromiscuousMode,
-    packet_graph_mode: PacketGraphMode,
-) -> Result<u64, anyhow::Error>
-where
-    T: Flow,
-{
-    let table_settings = FlowTableSettings {
-        active_timeout,
-        idle_timeout,
-        early_export,
-        expiration_check_interval,
-    };
-    if std::env::var("DARKFLOW_EXPERIMENT_INGRESS").as_deref() == Ok("verbs") {
-        #[cfg(not(feature = "verbs-ingress"))]
-        anyhow::bail!("verbs requires a build with --features verbs-ingress");
-        #[cfg(feature = "verbs-ingress")]
-        {
+enum Source {
+    Kernel(attachments::Ingress),
+    Verbs,
+}
+
+impl Source {
+    fn select(
+        args: &RealtimeArgs,
+        output: &OutputConfig,
+        experiment: Option<&std::ffi::OsStr>,
+    ) -> anyhow::Result<Self> {
+        use attachments::EXPERIMENT_ENV;
+        if args.domain.is_some() || !args.additional.is_empty() {
             anyhow::ensure!(
-                ingress_only
-                    && promiscuous_mode == PromiscuousMode::Disabled
-                    && packet_graph_mode == PacketGraphMode::Disabled,
-                "verbs requires --ingress-only without promiscuous mode or packet graph"
+                !args.additional.is_empty(),
+                "--domain needs at least two interfaces"
             );
-            return verbs::run(
-                interface,
-                usize::from(num_threads),
-                table_settings,
-                exporter,
-            )
-            .await;
+            anyhow::ensure!(
+                args.domain.is_some(),
+                "specify --domain for multiple interfaces"
+            );
+            anyhow::ensure!(
+                args.backend == Some(Backend::Verbs),
+                "multiple interfaces require explicit --backend verbs on isolated links"
+            );
+            let mut names = std::collections::HashSet::from([&args.interface]);
+            for name in &args.additional {
+                anyhow::ensure!(names.insert(name), "duplicate interface {name:?}");
+            }
+            anyhow::ensure!(
+                args.domain != Some(Domain::Independent)
+                    || !matches!(output.output, ExportMethodType::Print),
+                "independent domains require CSV or Parquet file output"
+            );
+        }
+        let legacy_verbs = experiment.is_some_and(|value| value == "verbs");
+        if let Some(backend) = args.backend {
+            anyhow::ensure!(
+                experiment.is_none() || (backend == Backend::Verbs && legacy_verbs),
+                "--backend conflicts with {EXPERIMENT_ENV}. Unset {EXPERIMENT_ENV} to select a backend explicitly"
+            );
+        }
+        if args.backend == Some(Backend::Verbs) || legacy_verbs {
+            anyhow::ensure!(
+                args.backend.is_some() || args.ingress_only,
+                "{EXPERIMENT_ENV}=verbs requires --ingress-only"
+            );
+            anyhow::ensure!(
+                !args.promiscuous && !output.packet_graph,
+                "verbs does not support --promiscuous or --packet-graph"
+            );
+            return Ok(Self::Verbs);
+        }
+        anyhow::ensure!(!args.verify_rss, "--verify-rss needs --backend verbs");
+        Ok(Self::Kernel(attachments::Ingress::select(
+            args.ingress_only,
+            experiment,
+        )?))
+    }
+}
+
+pub async fn handle_realtime<T: Flow>(
+    args: &RealtimeArgs,
+    num_threads: u8,
+    config: &ExportConfig,
+    output: OutputConfig,
+) -> anyhow::Result<u64> {
+    let table_settings = FlowTableSettings {
+        active_timeout: config.active_timeout,
+        idle_timeout: config.idle_timeout,
+        early_export: config.early_export,
+        expiration_check_interval: config.expiration_check_interval,
+    };
+    let experiment = std::env::var_os(attachments::EXPERIMENT_ENV);
+    match Source::select(args, &output, experiment.as_deref())? {
+        Source::Verbs => {
+            #[cfg(not(feature = "verbs-ingress"))]
+            anyhow::bail!("verbs requires a build with --features verbs-ingress");
+            #[cfg(feature = "verbs-ingress")]
+            {
+                let mut threads = usize::from(num_threads);
+                if config.threads.is_none() && args.domain == Some(Domain::Independent) {
+                    threads = (threads * (1 + args.additional.len())).min(num_cpus::get());
+                }
+                verbs::run::<T>(args, threads, table_settings, output).await
+            }
+        }
+        Source::Kernel(ingress) => {
+            crate::interfaces::lookup(&args.interface)?;
+            let graph = packet_graph_mode(&output);
+            let (exporter, writer) = spawn_output_writer::<T>(output, None)?;
+            let result =
+                run_kernel(args, ingress, num_threads, table_settings, graph, exporter).await;
+            writer.await??;
+            result
         }
     }
+}
+
+async fn run_kernel<T: Flow>(
+    args: &RealtimeArgs,
+    ingress: attachments::Ingress,
+    num_threads: u8,
+    table_settings: FlowTableSettings,
+    packet_graph_mode: PacketGraphMode,
+    exporter: impl FlowSink<T>,
+) -> anyhow::Result<u64> {
+    let interface = args.interface.as_str();
+    let promiscuous_mode = PromiscuousMode::from_flag(args.promiscuous);
     let settings = PipelineSettings::from_env(PipelineMode::Capture);
     let shard_count =
         NonZeroUsize::new(usize::from(num_threads)).context("thread count must be at least 1")?;
@@ -470,13 +536,11 @@ where
     );
     let routing = RingRouting::from_env(shard_count);
 
-    // Needed for older kernels
     bump_memlock_rlimit();
 
     let realtime_offset_us = compute_realtime_offset_us()?;
 
-    // Join before attaching and declare first, so the membership is dropped
-    // only after every classifier has been detached.
+    // Declaration order keeps membership active through classifier detach.
     let _promiscuous_membership = match promiscuous_mode {
         PromiscuousMode::Enabled => {
             let membership = PromiscuousMembership::join(interface)?;
@@ -486,7 +550,9 @@ where
         PromiscuousMode::Disabled => None,
     };
 
-    let mut capture = Capture::attach(interface, ingress_only)?;
+    let stopping = stop_signals()?;
+    let backend = ingress.name();
+    let mut capture = Capture::attach(interface, args.ingress_only, ingress)?;
     let (event_sources_v4, event_sources_v6) = capture.take_sources();
 
     let stats = std::env::var_os("DARKFLOW_REALTIME_STATS");
@@ -516,7 +582,6 @@ where
         latency.as_ref(),
     );
 
-    // Spawn a drain task and a dispatcher per event source
     let mut source_stats = Vec::new();
     let sources = event_sources_v4
         .into_iter()
@@ -553,18 +618,33 @@ where
     }
     .start(&mut handle_set, sources)?;
 
-    info!("Waiting for Ctrl-C...");
-
-    if let Some(packet_rx) = packet_rx {
-        let _ = launch_packet_tui(packet_rx).await;
-    }
-
-    let capture_result = tokio::select! {
-        stop = wait_for_stop() => stop,
-        result = handle_set.join_next(), if !handle_set.is_empty() => {
-            Err(unexpected_source_exit(result))
+    let capture_result = async {
+        if args.status_json {
+            crate::emit_status(
+                "ready",
+                serde_json::json!({
+                    "backend": backend,
+                    "inputs": [{"interface": interface}],
+                    "workers": shard_count,
+                    "ingress_only": args.ingress_only,
+                }),
+            )?;
         }
-    };
+        info!("Waiting for Ctrl-C...");
+
+        if let Some(packet_rx) = packet_rx {
+            let _ = launch_packet_tui(packet_rx, || exporter.is_closed()).await;
+        }
+
+        tokio::select! {
+            stop = stopping => stop,
+            () = exporter.closed() => Err(anyhow::anyhow!("output writer stopped")),
+            result = handle_set.join_next(), if !handle_set.is_empty() => {
+                Err(unexpected_source_exit(result))
+            }
+        }
+    }
+    .await;
     let before_detach = latency.as_ref().map_or(0, |stats| stats.completed());
     graph_tasks.shutdown().await;
 
@@ -588,6 +668,18 @@ where
     let decoded = drain_result?;
     let processed = shard_result?;
     let totals = capture.log_totals()?;
+    if args.status_json {
+        crate::emit_status(
+            "counters",
+            serde_json::json!({
+                "submitted_events": totals.submitted,
+                "ring_dropped": totals.dropped,
+                "decoded": decoded,
+                "processed_packets": processed,
+                "tc_segments": totals.segments,
+            }),
+        )?;
+    }
     info!("Total dropped packets before exit: {}", totals.dropped);
     anyhow::ensure!(
         decoded == totals.submitted,
@@ -700,26 +792,21 @@ fn read_env_usize(var_name: &str, default_value: usize) -> usize {
 
 const PACKET_GRAPH_INTERVAL: Duration = Duration::from_millis(100);
 const PACKET_GRAPH_INTERVALS: usize = 100;
-/// Events a source counts locally before adding them to the graph counter, so a
-/// ring that never drains empty still reports progress.
+// Report progress even when a ring never drains.
 const PACKET_GRAPH_RECORD_BATCH: u64 = 1024;
 
-/// Packets counted for the realtime graph since its last tick.
 #[derive(Clone)]
 struct PacketGraphState {
     packets_since_tick: Arc<AtomicU64>,
 }
 
 impl PacketGraphState {
-    /// Sources add once per drained batch, keeping the shared counter off the
-    /// per-packet path.
     fn record_packets(&self, packets: u64) {
         self.packets_since_tick
             .fetch_add(packets, Ordering::Relaxed);
     }
 
-    /// Publishes per-interval packet counts, newest first, for the last
-    /// `PACKET_GRAPH_INTERVALS` ticks. Intervals without packets count as zero.
+    /// Newest interval first, including zeros.
     async fn publish_intervals(self, packet_tx: watch::Sender<Vec<(u64, u64)>>) {
         let mut intervals = VecDeque::with_capacity(PACKET_GRAPH_INTERVALS + 1);
         let mut ticker = tokio::time::interval(PACKET_GRAPH_INTERVAL);
@@ -763,8 +850,7 @@ fn read_clock_us(clock_id: libc::clockid_t) -> Result<i64, anyhow::Error> {
 }
 
 fn bump_memlock_rlimit() {
-    // Bump the memlock rlimit. This is needed for older kernels that don't use the
-    // new memcg based accounting, see https://lwn.net/Articles/837122/
+    // Older kernels charge BPF allocations against RLIMIT_MEMLOCK.
     let rlim = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
@@ -779,6 +865,45 @@ fn bump_memlock_rlimit() {
 mod tests {
     use super::*;
     use crate::flows::rusti_flow::RustiFlow;
+
+    #[test]
+    fn resolves_only_unambiguous_capture_backends() {
+        let output = OutputConfig::default();
+        let select = |backend, ingress_only, env: Option<&str>| {
+            let args = RealtimeArgs {
+                backend,
+                ingress_only,
+                ..Default::default()
+            };
+            Source::select(&args, &output, env.map(std::ffi::OsStr::new))
+        };
+        for backend in [None, Some(Backend::Tc)] {
+            assert!(matches!(
+                select(backend, false, None),
+                Ok(Source::Kernel(attachments::Ingress::SplitTc))
+            ));
+        }
+        for env in ["single-tc", "xdp-driver", "xdp-skb"] {
+            assert!(matches!(
+                select(None, true, Some(env)),
+                Ok(Source::Kernel(attachments::Ingress::Experiment(_)))
+            ));
+            assert!(select(None, false, Some(env)).is_err());
+            assert!(select(Some(Backend::Verbs), true, Some(env)).is_err());
+            assert!(select(Some(Backend::Tc), true, Some(env)).is_err());
+        }
+        assert!(matches!(
+            select(Some(Backend::Verbs), false, None),
+            Ok(Source::Verbs)
+        ));
+        assert!(matches!(
+            select(None, true, Some("verbs")),
+            Ok(Source::Verbs)
+        ));
+        assert!(select(Some(Backend::Tc), true, Some("verbs")).is_err());
+        assert!(select(None, false, Some("verbs")).is_err());
+        assert!(select(None, true, Some("typo")).is_err());
+    }
 
     #[tokio::test]
     async fn shard_accounting_counts_packets_including_the_final_partial_batch() {

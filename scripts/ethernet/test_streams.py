@@ -3,6 +3,7 @@ from contextlib import redirect_stderr
 from io import BytesIO, StringIO
 from pathlib import Path
 import ipaddress
+import json
 import shutil
 import struct
 import subprocess
@@ -11,8 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmark import csv_summary, parse_args, summarize
+from benchmark import FULL_HEADER_SHA256, csv_summary, parse_args, summarize
 from calibrate import SESSION_PACKETS, assess, control_frames, send_verbs, session_totals, tuple_digest
+from identity_expect import expectations
 from verify_ingress import checksum
 
 
@@ -35,13 +37,61 @@ class StreamsTest(unittest.TestCase):
                         "-I", receiver, Path(__file__).with_name(f"{name}.c"),
                         "-libverbs", "-lmlx5", "-o", exe],
                        check=True)
-        subprocess.run([exe], check=True)
+        return subprocess.check_output([exe], text=True)
 
     def test_multi_packet_requests(self):
         self.run_mlx5_test("test_empw")
 
     def test_striding_receive_completions(self):
         self.run_mlx5_test("test_striding")
+
+    def test_identity_expectations_require_complete_raw_tx_counts(self):
+        tx = dict(counts=[10, 4, 12, 6], payload_bytes=[200, 80, 240, 120],
+                  sent=32, generated=32, completed=32, completion_events=1, post_batch=32,
+                  tagged=True, errors=0, session_packets=0)
+        self.assertEqual(list(expectations(tx)), ["RFTX1 2 0 32", "10 12 200 240", "4 6 80 120"])
+        for invalid in [dict(tagged=False), dict(completed=31), dict(completion_events=2),
+                        dict(counts=[10, 4, 11, 6]), dict(payload_bytes=640), dict(session_packets=31)]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                list(expectations(tx | invalid))
+        udp = tx | dict(udp_worker_tags=True, frame_bytes=64, counts=[10, 4, 18],
+                        payload_bytes=[180, 72, 324], workers=[dict(sent=32, completed=32)])
+        self.assertEqual(list(expectations(udp)), [
+            "RFTU1 3 1 32 64", "32", "10 0 180 0", "4 0 72 0", "18 0 324 0"])
+        for invalid in [dict(workers=[]), dict(frame_bytes=65), dict(workers=[dict(sent=32, completed=31)])]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                list(expectations(udp | invalid))
+
+    def test_identity_receiver(self):
+        rows = self.run_mlx5_test("test_identity").splitlines()
+        good, control, gaps, integrity, ordering, udp, wrong = map(json.loads, rows)
+
+        def fields(row, names):
+            return [row[k] for k in names.split()]
+
+        self.assertEqual(fields(good, "matched queue_by_flow received data controls bidirectional_flows"),
+                         [True, [0, 1, 0, 1], 140, 120, 20, 4])
+        self.assertEqual(fields(control, "matched completed_tx received packet_count_mismatches "
+                                        "missing_controls extra_controls"),
+                         [False, 128, 128, 0, 1, 1])
+        self.assertEqual(fields(gaps, "matched queue_by_flow split_flows duplicates direction_conflicts "
+                                     "reordered missing_data missing_prefix missing_interior "
+                                     "missing_suffix entirely_absent_data extra_data"),
+                         [False, [-2, -1, 0, -1], 1, 1, 1, 1, 7, 1, 1, 3, 2, 1])
+        self.assertEqual(fields(integrity, "matched background unexpected data bad_ip_checksums "
+                                          "bad_transport_checksums bad_tags bad_payloads out_of_range "
+                                          "missing_data packet_count_mismatches payload_byte_mismatches"),
+                         [False, 1, 2, 4, 1, 2, 1, 1, 1, 0, 0, 0])
+        self.assertEqual(fields(ordering, "matched missing_data packet_count_mismatches reordered"),
+                         [False, 0, 0, 4])
+        self.assertEqual(ordering["ordering"], dict(
+            same_direction=2, opposite_direction=2, phc_earlier=1, phc_equal=1, phc_later=2,
+            max_earlier_ns=10, max_later_ns=60, max_ordinal_gap=1, phc_regressions_on_advance=1))
+        self.assertEqual(fields(udp, "matched ordinal_scope received reordered queue_by_flow fixed_size_match"),
+                         [True, "tx_worker", 64, 0, [0, 1, 0, 1, 0, 1, 0], True])
+        self.assertEqual(fields(wrong, "matched received missing_prefix missing_interior missing_suffix "
+                                      "wrong_tuple duplicates bad_payloads bad_transport_checksums"),
+                         [False, 62, 1, 2, 1, 1, 1, 1, 1])
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc"), "Linux C headers required")
     def test_tag_identifies_each_data_packet_and_covers_the_odd_tail(self):
@@ -51,7 +101,7 @@ class StreamsTest(unittest.TestCase):
 int main(void) {
     uint8_t bytes[9014] = {0};
     struct ether_header eth = {0};
-    unsigned ids[] = {0, 1, 299998, 299999, 524287, 524288, 524289, 599998, 599999};
+    unsigned ids[] = {0, 1, 299998, 299999, 524287, 524288, 524289, 999998, 999999};
     unsigned sizes[] = {82, 83, 91, 1501, 9014};
     for (unsigned j = 0; j < sizeof(ids) / sizeof(*ids); j++) {
         unsigned id = ids[j];
@@ -78,7 +128,7 @@ int main(void) {
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", Path(__file__).parent,
                         "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
         frames = BytesIO(subprocess.check_output([exe]))
-        for index in (0, 1, 299998, 299999, 524287, 524288, 524289, 599998, 599999):
+        for index in (0, 1, 299998, 299999, 524287, 524288, 524289, 999998, 999999):
             tcp = bool(index & 1)
             v6 = bool(index & 2)
             for k, size in enumerate((82, 83, 91, 1501, 9014)):
@@ -109,13 +159,16 @@ int main(void) {
                     self.assertEqual(control[54:], bytes(6))
         self.assertEqual(frames.read(), b"")
 
-    def test_tagged_mode_rejects_short_frames_and_static_templates(self):
+    def test_tagged_mode_accepts_fixed_udp_and_streams_with_room_for_tags(self):
         base = ["--sender", "s", "--receiver", "r", "--tx", "tx", "--rx", "rx",
                 "--workdir", "work", "--out", "test", "--rate", "200", "--verbs-tagged"]
         streams = base + ["--verbs-flows", "1000", "--verbs-profile", "mixed-sessions"]
-        for args in (base, base + ["--verbs-flows", "1000"], streams + ["--size", "85"]):
+        udp = base + ["--verbs-flows", "1000"]
+        for args in (base, udp + ["--verbs-profile", "tcp-pairs"], udp + ["--size", "mix-364"],
+                     streams + ["--size", "85"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(args)
+        self.assertTrue(parse_args(udp + ["--size", "64"]).verbs_tagged)
         self.assertTrue(parse_args(streams + ["--size", "86"]).verbs_tagged)
         self.assertTrue(parse_args(streams + ["--size", "mix-364"]).verbs_tagged)
 
@@ -128,7 +181,7 @@ int main(void) {
     unsigned char frame[9014] = {0};
     struct ether_header eth = {0};
     unsigned sizes[] = {77, 244, 749, 1243, 1499, 9014};
-    unsigned ids[] = {3, 0, 1, 2, 55536, 55537, 299998, 299999, 599996, 599997, 599998, 599999};
+    unsigned ids[] = {3, 0, 1, 2, 55536, 55537, 299998, 299999, 999996, 999997, 999998, 999999};
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++)
         for (unsigned j = 0; j < sizeof(ids) / sizeof(*ids); j++)
             for (unsigned r = 0; r < 2; r++) {
@@ -145,7 +198,7 @@ int main(void) {
                         "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
         frames = BytesIO(subprocess.check_output([exe]))
         for size in (77, 244, 749, 1243, 1499, 9014):
-            for index in (3, 0, 1, 2, 55536, 55537, 299998, 299999, 599996, 599997, 599998, 599999):
+            for index in (3, 0, 1, 2, 55536, 55537, 299998, 299999, 999996, 999997, 999998, 999999):
                 for reverse in (False, True):
                     frame = frames.read(size)
                     packet = frame[14:]
@@ -305,6 +358,25 @@ int main(int argc, char **argv) {
                 self.assertEqual(parse_args(args + [str(size)]).verbs_tcp_options, mode)
                 with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                     parse_args(args + [str(size - 1)])
+
+    @patch("calibrate.verbs_device", return_value=Path("test_device"))
+    @patch("calibrate.time.sleep")
+    @patch("calibrate.subprocess.check_output")
+    def test_udp_seed_and_hot_tuple_selection(self, run, _sleep, _device):
+        base = "--sender s --receiver r --tx tx --rx rx --workdir lab --out trial --rate 200 --size 1518".split()
+        options = "--verbs-seed 4294967295 --verbs-hot-percent 80".split()
+        udp = ["--verbs-flows", "2"]
+        for invalid in [[], ["--verbs-flows", "1"], udp + ["--verbs-tagged"],
+                        udp + ["--verbs-profile", "tcp-pairs"], udp + ["--verbs-seed", "0"],
+                        udp + ["--verbs-seed", "4294967296"], udp + ["--verbs-hot-percent", "0"],
+                        udp + ["--verbs-hot-percent", "100"]]:
+            with self.subTest(invalid=invalid), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(base + options + invalid)
+        case = vars(parse_args(base + udp + options + ["--cpus", "3,5"]))
+        run.side_effect = ["tx_packets_phy: 1", '{"sent":10,"counts":[8,2]}', "tx_packets_phy: 11"]
+        with patch.object(Path, "read_bytes", return_value=b"sender"):
+            send_verbs(dict(case, tx_mac="source", rx_mac="target"))
+        self.assertEqual(run.call_args_list[1].args[0][8:], ["--seed", "4294967295", "--hot-percent", "80", "3", "5"])
 
     @patch("calibrate.verbs_device", return_value=Path("test_device"))
     @patch("calibrate.time.sleep")
@@ -482,9 +554,9 @@ int main(int argc, char **argv) {
                   "packet_len_total\n")
         rows = ("198.18.0.1,9,198.19.0.1,10000,17,1,1,0,0,0,8,0,8,8,36\n"
                 "198.18.0.10,9,198.19.0.1,34473,17,2,1,1,0,0,20,30,50,16,106\n"
-                "2001:db8:19::1,54649,2001:db8:18::9:27c0,9,6,3,2,1,3,0,500,40,540,60,720\n")
+                "2001:db8:19::1,10369,2001:db8:18::f:4240,9,6,3,2,1,3,0,500,40,540,60,720\n")
         path.write_text(header + rows)
-        flows = 600_000
+        flows = 1_000_000
         report = csv_summary(path, flows, "mixed-streams")
         expected = [0] * (2 * flows)
         expected[0] = expected[524288] = expected[flows + 524288] = expected[flows - 1] = 1
@@ -501,10 +573,17 @@ int main(int argc, char **argv) {
     def test_payload_digest_guards_equal_packet_totals(self, assess):
         assess.return_value = dict(qualified=True, host_gap=100, buffer_misses=0)
         metrics = dict(processed_packets=100, csv_packets=100, received_frames=100,
+                       export_schema_sha256=FULL_HEADER_SHA256, export_rows=1, direction_errors=0,
+                       test_rows=1, duplicate_shutdown_rows=0,
                        exported=100, port_buffer_misses=0, counts_sha256="same", payload_sha256="a")
         with patch("builtins.print"):
-            result = summarize(dict(verbs_profile="mixed-streams", verbs_flows=4), self.directory,
-                               dict(sent=100, counts_sha256="same", payload_sha256="b"),
-                               dict(rx_packets_phy=100), metrics)
+            case = dict(verbs_profile="mixed-streams", verbs_flows=4, cpus=[2],
+                        seconds=1, rate=1, size="min")
+            tx = dict(seconds=1, requested=1488095, generated=100, completed=100, sent=100,
+                      counts_sha256="same", payload_sha256="b", completion_events=10,
+                      post_batch=10, start_ns=0, finish_ns=10**9, drain_ns=0,
+                      workers=[dict(cpu=2, sent=100, completed=100, drain_ns=0)])
+            result = summarize(case, self.directory, tx, dict(rx_packets_phy=100), metrics)
+        self.assertTrue(result["qualified"])
         self.assertEqual((result["coverage"], result["reconciled"], result["payload_match"],
                           result["per_flow_match"], result["complete"]), (1, True, False, False, False))

@@ -3,13 +3,13 @@ mod pending;
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::NonNull,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use super::clock::Clock;
+use super::{clock::Clock, rss, steering::Port};
 use crate::packet_features::PacketFeatures;
 use anyhow::{ensure, Context};
 use pending::Pending;
@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn rf_open(name: *const c_char, count: u32, stride: u32, width: u32, depth: u32)
         -> *mut c_void;
     fn rf_close(rx: *mut c_void);
+    fn rf_rss_slots(rx: *const c_void) -> u32;
     fn rf_attach(rx: *mut c_void, mac: *const u8) -> c_int;
     fn rf_detach(rx: *mut c_void) -> c_int;
     fn rf_poll(rx: *mut c_void, index: u32, out: *mut Frame, capacity: c_int) -> c_int;
@@ -50,16 +51,67 @@ impl Drop for Device {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct Layout {
+    interface: String,
+    pub(super) queues: usize,
+    pub(super) rss_slots: u32,
+    strides: u32,
+    stride_bytes: u32,
+    clock: String,
+    offset_us: i64,
+}
+
 pub(super) struct Receiver {
+    pub(super) layout: Layout,
     device: Arc<Device>,
+    net: PathBuf,
+    link: Link,
+    counter: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Link {
+    index: u32,
+    mtu: u32,
     mac: [u8; 6],
-    counter: std::path::PathBuf,
+    changes: u64,
+}
+
+impl Link {
+    fn read(net: &Path) -> anyhow::Result<Self> {
+        let read = |file: &str| {
+            fs::read_to_string(net.join(file))
+                .with_context(|| format!("reading {file} on {}", net.display()))
+        };
+        ensure!(
+            read("carrier")?.trim() == "1",
+            "no carrier on {}",
+            net.display()
+        );
+        let address = read("address")?;
+        let mut mac = [0; 6];
+        let mut bytes = address.trim().split(':');
+        for byte in &mut mac {
+            let part = bytes.next().context("missing MAC byte")?;
+            ensure!(part.len() == 2, "expected Ethernet address");
+            *byte = u8::from_str_radix(part, 16)?;
+        }
+        ensure!(bytes.next().is_none(), "expected Ethernet address");
+        Ok(Self {
+            index: read("ifindex")?.trim().parse()?,
+            mtu: read("mtu")?.trim().parse()?,
+            mac,
+            changes: read("carrier_changes")?.trim().parse()?,
+        })
+    }
 }
 
 pub(super) struct Queue {
     device: Arc<Device>,
     index: u32,
     pub(super) clock: Arc<Clock>,
+    pub(super) expected: Option<Arc<rss::Table>>,
     window_ns: u64,
 }
 
@@ -87,11 +139,8 @@ pub(super) fn open(interface: &str, count: usize) -> anyhow::Result<(Receiver, V
         (1..=32).contains(&count),
         "verbs requires --threads between 1 and 32"
     );
-    ensure!(
-        !interface.contains('/') && !matches!(interface, "" | "." | ".."),
-        "unknown interface"
-    );
-    let window_ns = match std::env::var("DARKFLOW_VERBS_REORDER_NS") {
+    let info = crate::interfaces::lookup(interface)?;
+    let window_ns = match std::env::var("RUSTIFLOW_VERBS_REORDER_NS") {
         Ok(value) => value
             .parse::<u64>()
             .context("invalid DARKFLOW_VERBS_REORDER_NS")?,
@@ -108,28 +157,20 @@ pub(super) fn open(interface: &str, count: usize) -> anyhow::Result<(Receiver, V
         Err(error) => return Err(error.into()),
     };
     let net = Path::new("/sys/class/net").join(interface);
-    let clock = Arc::new(Clock::open(&net)?);
-    let name = fs::read_dir(net.join("device/infiniband"))?
-        .next()
-        .context("missing verbs device")??
-        .file_name();
+    let name = info
+        .rdma_port1
+        .context("expected exactly one matching RDMA device on port 1")?;
     let port = net.join("device/infiniband").join(&name).join("ports/1");
-    ensure!(
-        fs::read_to_string(port.join("gid_attrs/ndevs/0"))?.trim() == interface,
-        "verbs port 1 does not match {interface}"
-    );
     let counter = port.join("hw_counters/out_of_buffer");
-    let name = CString::new(name.as_encoded_bytes())?;
-    let address = fs::read_to_string(net.join("address"))?;
+    let name = CString::new(name)?;
+    let clock_name = info.clock.context("expected one hardware clock")?;
+    let clock = Arc::new(Clock::open(interface, &clock_name)?);
+    let link = Link::read(&net)?;
+    let mtu = link.mtu;
     ensure!(
-        address.trim().len() == 17 && address.trim().split(':').count() == 6,
-        "expected Ethernet address"
+        link.index == info.index && mtu == info.mtu,
+        "interface changed during discovery"
     );
-    let mut mac = [0; 6];
-    for (dest, part) in mac.iter_mut().zip(address.trim().split(':')) {
-        *dest = u8::from_str_radix(part, 16)?;
-    }
-    let mtu = fs::read_to_string(net.join("mtu"))?.trim().parse::<u32>()?;
     ensure!(mtu <= 16000, "unsupported MTU");
     let stride = (mtu + 18).next_multiple_of(256);
     // SAFETY: name is NUL terminated. The returned pointer is uniquely owned.
@@ -140,20 +181,34 @@ pub(super) fn open(interface: &str, count: usize) -> anyhow::Result<(Receiver, V
             .context("opening hardware receive queues")?,
     ));
     if width != 0 {
-        log::info!("Verbs striding queues={count} strides={depth} bytes={width}");
+        log::info!(
+            "Verbs striding queues={count} strides={depth} bytes={width} interface={interface}"
+        );
     }
     let queues = (0..count as u32)
         .map(|index| Queue {
             device: device.clone(),
             index,
             clock: clock.clone(),
+            expected: None,
             window_ns,
         })
         .collect();
     Ok((
         Receiver {
+            layout: Layout {
+                interface: interface.to_owned(),
+                queues: count,
+                // SAFETY: the live device owns this immutable indirection table.
+                rss_slots: unsafe { rf_rss_slots(raw) },
+                strides: depth,
+                stride_bytes: width,
+                clock: clock_name,
+                offset_us: clock.offset_us,
+            },
             device,
-            mac,
+            net,
+            link,
             counter,
         },
         queues,
@@ -175,24 +230,47 @@ impl Receiver {
             .trim()
             .parse()?)
     }
+}
 
-    pub(super) fn attach(&mut self) -> anyhow::Result<()> {
+impl Port for Receiver {
+    fn check(&self) -> anyhow::Result<()> {
+        ensure!(
+            Link::read(&self.net)? == self.link,
+            "interface or carrier changed on {}",
+            self.net.display()
+        );
+        Ok(())
+    }
+
+    fn attach(&mut self) -> anyhow::Result<()> {
         // SAFETY: only this controller registers the rule, mac has six bytes.
-        check(unsafe { rf_attach(self.device.0.as_ptr(), self.mac.as_ptr()) })
+        check(unsafe { rf_attach(self.device.0.as_ptr(), self.link.mac.as_ptr()) })
             .context("installing hardware steering")
     }
 
-    pub(super) fn detach(&mut self) -> anyhow::Result<()> {
+    fn detach(&mut self) -> anyhow::Result<()> {
         // SAFETY: exclusive controller, queues and backing memory remain alive.
         check(unsafe { rf_detach(self.device.0.as_ptr()) }).context("removing hardware steering")
     }
 }
 
 impl Queue {
+    pub(super) fn decode(
+        &self,
+        bytes: &[u8],
+        timestamp_us: i64,
+    ) -> anyhow::Result<Option<PacketFeatures>> {
+        match &self.expected {
+            Some(table) => table.decode(self.index, bytes, timestamp_us),
+            None => Ok(crate::pcap::decode_frame(bytes, timestamp_us, false)),
+        }
+    }
+
     // Construct the buffer on its owner thread. Pending descriptors borrow
     // registered memory and never cross a thread boundary.
-    pub(super) fn into_poller(self) -> Poller {
+    pub(super) fn into_poller(self, worker: usize) -> Poller {
         Poller {
+            worker,
             pending: Pending::new(self.window_ns),
             queue: self,
         }
@@ -200,6 +278,7 @@ impl Queue {
 }
 
 pub(super) struct Poller {
+    worker: usize,
     queue: Queue,
     pending: Pending,
 }
@@ -214,6 +293,18 @@ impl Poller {
     }
 
     pub(super) fn poll(&mut self, packets: &mut Vec<PacketFeatures>) -> anyhow::Result<usize> {
+        self.poll_frames(|queue, bytes, ns| {
+            if let Some(packet) = queue.decode(bytes, (ns / 1000) as i64 + queue.clock.offset_us)? {
+                packets.push(packet);
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn poll_frames(
+        &mut self,
+        mut accept: impl FnMut(&Queue, &[u8], u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<usize> {
         let rx = self.queue.device.0.as_ptr();
         let index = self.queue.index;
         let pending = &mut self.pending;
@@ -244,27 +335,22 @@ impl Poller {
             let output = pending.ready(n as usize);
             let ready = output.len();
             if ready != 0 {
-                for f in output {
+                let result = output.iter().try_for_each(|f| {
                     // SAFETY: checked completions own initialized registered
                     // bytes until they are reposted below. Sorting moves only
                     // descriptors and never repeats or drops a slot.
                     let bytes = unsafe { std::slice::from_raw_parts(f.bytes, f.len as usize) };
-                    if let Some(packet) = crate::pcap::decode_frame(
-                        bytes,
-                        (f.ns / 1000) as i64 + self.queue.clock.offset_us,
-                        false,
-                    ) {
-                        packets.push(packet);
-                    }
-                }
+                    accept(&self.queue, bytes, f.ns)
+                });
                 // SAFETY: no packet holds a reference to a completed slot.
-                check(unsafe { rf_repost(rx, index, output.as_ptr(), ready as c_int) })
-                    .context("reposting receive buffers")?;
-            }
-            pending.advance(n as usize, ready);
-            if ready != 0 {
+                let repost =
+                    check(unsafe { rf_repost(rx, index, output.as_ptr(), ready as c_int) });
+                pending.advance(n as usize, ready);
+                repost.context("reposting receive buffers")?;
+                result?;
                 return Ok(ready);
             }
+            pending.advance(n as usize, 0);
         }
     }
 }
@@ -275,7 +361,7 @@ impl Drop for Poller {
         if self.queue.window_ns != 0 {
             log::info!(
                 "Verbs ordering queue={} window_ns={} late={} forced={} remaining={}",
-                self.queue.index,
+                self.worker,
                 self.queue.window_ns,
                 stats.late,
                 stats.forced,
@@ -288,6 +374,41 @@ impl Drop for Poller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_link_flaps_without_waiting_for_a_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |key, value| fs::write(root.path().join(key), value).unwrap();
+        for (key, value) in [
+            ("ifindex", "7"),
+            ("carrier", "1"),
+            ("carrier_changes", "8"),
+            ("mtu", "1500"),
+            ("address", "02:00:00:00:00:ff"),
+        ] {
+            write(key, value);
+        }
+        let link = Link::read(root.path()).unwrap();
+        assert_eq!(
+            link,
+            Link {
+                index: 7,
+                mtu: 1500,
+                changes: 8,
+                mac: [2, 0, 0, 0, 0, 255]
+            }
+        );
+        write("carrier", "0");
+        assert!(Link::read(root.path()).is_err());
+        write("carrier", "1");
+        write("carrier_changes", "10");
+        assert_ne!(Link::read(root.path()).unwrap(), link);
+        write("carrier_changes", "8");
+        write("ifindex", "9");
+        assert_ne!(Link::read(root.path()).unwrap(), link);
+        write("address", "01:02");
+        assert!(Link::read(root.path()).is_err());
+    }
 
     #[test]
     fn accepts_only_whole_power_of_two_striding_queues() {
@@ -325,7 +446,10 @@ mod tests {
             let Err(error) = open(name, count) else {
                 panic!("unexpected receiver");
             };
-            assert_eq!(error.to_string(), "unknown interface");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid network interface {name:?}")
+            );
         }
     }
 }

@@ -2,13 +2,16 @@
 """Tier 1 local pktgen worker and shared Ethernet trial helpers."""
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
+import tarfile
 import time
 
 from metrics import LoadWindow, wait_usage
@@ -19,7 +22,6 @@ SIZES = {
     "min": [(64, 100)],
     "256": [(256, 100)],
     "364": [(364, 100)],
-    # Same mean as the fixed-size packet-rate probe, across five RX buckets.
     "mix-364": [(100, 50), (250, 20), (500, 10), (622, 10), (1518, 10)],
     "512": [(512, 100)],
     "mtu": [(1518, 100)],
@@ -39,8 +41,47 @@ NET = Path("/sys/class/net")
 PG = Path("/proc/net/pktgen")
 
 
+def guarded(rules, device, destination, length):
+    drop = dict(src="all", action="blackhole", dst=destination, dstlen=length)
+    for candidate in rules:
+        rank = candidate["priority"]
+        if candidate != dict(drop, iif=device, priority=rank):
+            continue
+        # Equal priorities can precede this drop. Allow only local or equivalent drops.
+        return all(r["priority"] > rank or r == dict(priority=0, src="all", table="local")
+                   or r == dict(drop, iif=r.get("iif"), priority=r["priority"]) for r in rules)
+    return False
+
+
+def check_isolation(device, net=NET, sysctl=Path("/proc/sys/net")):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", device):
+        raise ValueError("invalid interface")
+    if (net / device / "master").is_symlink():
+        raise ValueError(f"{device} belongs to a master device, use a dedicated port")
+    modes = {}
+    for version, destination, length in [(4, "198.18.0.0", 15), (6, "2001:db8::", 32)]:
+        family = f"ipv{version}"
+        ip = ["ip", "-j", f"-{version}"]
+        routes = json.loads(subprocess.check_output(
+            [*ip, "route", "show", "table", "all", "default"], text=True))
+        for route in routes:
+            if route.get("nhid") or any(hop.get("dev") == device
+                                        for hop in [route, *route.get("nexthops", [])]):
+                raise ValueError(f"{device} may carry a default route, use a dedicated port")
+        conf = sysctl / family / "conf"
+        flags = [(conf / name / "forwarding").read_text().strip() for name in (device, "all")]
+        if all(flag == "0" for flag in flags):
+            modes[family] = "off"
+            continue
+        rules = json.loads(subprocess.check_output([*ip, "rule", "show"], text=True))
+        if not guarded(rules, device, destination, length):
+            raise ValueError(f"{device} has {family} forwarding without an early input blackhole "
+                             f"for {destination}/{length}, see docs/ethernet-gauntlet.md")
+        modes[family] = "blackhole"
+    return modes
+
+
 def frame_mix(size):
-    """Resolve a profile or an exact untagged frame size, including FCS."""
     if size in SIZES:
         return SIZES[size]
     if re.fullmatch(r"[1-9][0-9]{1,3}", size) and 64 <= int(size) <= 9018:
@@ -59,7 +100,6 @@ def target_pps(rate, size):
 def create_output(path):
     path.mkdir(parents=True, exist_ok=False)
     if os.geteuid() == 0 and "SUDO_UID" in os.environ:
-        # Let the invoking researcher manage the generated files without sudo.
         fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fchown(fd, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
@@ -86,10 +126,10 @@ def configure_pktgen(case, cpu, queue, stack, *, port_min):
     size = ("pkt_size " + str(mix[0][0] - 4) if len(mix) == 1 else
             "imix_weights " + " ".join(f"{n-4},{weight}" for n, weight in mix))
     burst = case["burst"]
-    # Pktgen paces groups. Keep the aggregate packet budget constant.
+    # pktgen paces groups.
     groups = round(target_pps(case["rate"], case["size"]) / burst)
     pps = (groups + queue) // len(case["cpus"])
-    # Backstop if the controlling process disappears before timed stop.
+    # Bound TX even if the controller exits.
     count = pps * burst * (case["seconds"] + 2)
     for cmd in ("clone_skb 0", f"burst {burst}", size, f"count {count}", f"ratep {pps}",
                 f"queue_map_min {queue}", f"queue_map_max {queue}", f"dst_mac {case['rx_mac']}",
@@ -108,17 +148,21 @@ def worker_totals(reports):
     sent = errors = 0
     starts, stops = [], []
     for report in reports.values():
-        packets = re.search(r"pkts-sofar: (\d+)\s+errors: (\d+)", report)
-        window = re.search(r"started: (\d+)us\s+stopped: (\d+)us", report)
-        if not packets or not window or not int(packets[1]):
+        packets = re.findall(r"pkts-sofar: (\d+)\s+errors: (\d+)", report)
+        window = re.findall(r"started: (\d+)us\s+stopped: (\d+)us", report)
+        if len(packets) != 1 or len(window) != 1:
             raise RuntimeError("missing worker traffic")
-        sent += int(packets[1])
-        errors += int(packets[2])
-        starts.append(int(window[1]))
-        stops.append(int(window[2]))
-    elapsed = (max(stops) - min(starts)) / 1e6
-    if elapsed <= 0:
+        count, failed = map(int, packets[0])
+        if not count:
+            raise RuntimeError("missing worker traffic")
+        sent += count
+        errors += failed
+        start, stop = map(int, window[0])
+        starts.append(start)
+        stops.append(stop)
+    if not starts or min(stops) <= max(starts):
         raise RuntimeError("invalid pktgen window")
+    elapsed = (max(stops) - min(starts)) / 1e6
     return sent, errors, elapsed
 
 
@@ -152,12 +196,71 @@ def export_path(args):
     return args.out / f"flows.{extension}"
 
 
+def rotation_size(value):
+    mib = int(value)
+    if not 0 < mib < 1 << 44:
+        raise argparse.ArgumentTypeError("expected a positive MiB target fitting in u64 bytes")
+    return mib
+
+
+def member_path(base, index):
+    return base.with_name(f"flows.{index:06d}{base.suffix}")
+
+
+def series_paths(base):
+    found = set(base.parent.glob("flows.*"))
+    paths = [member_path(base, i + 1) for i in range(len(found))]
+    if not paths or set(paths) != found:
+        raise ValueError("missing, unexpected or unfinished export member")
+    return paths
+
+
+def open_member(path):
+    file = open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+    info = os.fstat(file.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size == 0:
+        file.close()
+        raise ValueError(f"expected a nonempty regular export member: {path}")
+    return file
+
+
+def manifest_digest(members):
+    return hashlib.sha256(json.dumps(members, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def export_manifest(base):
+    members = []
+    for path in series_paths(base):
+        with open_member(path) as file:
+            members.append(dict(name=path.name, bytes=os.fstat(file.fileno()).st_size,
+                                sha256=hashlib.file_digest(file, "sha256").hexdigest()))
+    return dict(export_members=members, export_bytes=sum(m["bytes"] for m in members),
+                export_sha256=manifest_digest(members))
+
+
+def stream_archive(trial, kind):
+    if kind not in ("csv", "parquet") or not re.fullmatch(r"trial-[A-Za-z0-9_-]+", trial):
+        raise ValueError("unexpected archive request")
+    directory = Path(__file__).resolve().parent / trial
+    if directory.is_symlink():
+        raise ValueError("unexpected receiver directory link")
+    paths = series_paths(directory / f"flows.{kind}")
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+        for path in paths:
+            with open_member(path) as file:
+                entry = tarfile.TarInfo(path.name)
+                entry.size = os.fstat(file.fileno()).st_size
+                archive.addfile(entry, file)
+
+
 def capture_command(args):
     flags = EXPORTS[args.export]
     threads = ["--threads", str(args.verbs_queues)] if getattr(args, "verbs_queues", None) else []
     timeout = getattr(args, "active_timeout", None)
     expiry = ["--active-timeout", str(timeout)] if timeout is not None else []
-    return [args.binary, *threads, *expiry, *flags, "--export-path", str(export_path(args)),
+    mib = getattr(args, "rotate_mib", None)
+    rotation = ["--rotate-mib", str(mib)] if mib is not None else []
+    return [args.binary, *threads, *expiry, *flags, *rotation, "--export-path", str(export_path(args)),
             "realtime", args.rx] + ([] if getattr(args, "send_to_peer", False) else ["--ingress-only"])
 
 
@@ -177,21 +280,54 @@ def start_capture(args, cleanup):
     return proc
 
 
+TC_COUNTERS = r"matched_packets=(\d+), submitted_events=(\d+), dropped_packets=(\d+)"
+
+
+def tc_segments(log, counters, hooks):
+    if "TC segments " not in log:
+        return {}
+    labels = {f"{hook}-ipv{version}" for hook in hooks for version in (4, 6)}
+    matched = re.findall(r"eBPF counters (\S+): " + TC_COUNTERS + "$", log, re.M)
+    segments = re.findall(r"TC segments (\S+) grouped_skbs=(\d+) extra_segments=(\d+)$", log, re.M)
+    if (len(matched) != len(counters) or len(matched) != len(labels)
+            or {k for k, *_ in matched} != labels or len(segments) != len(labels)
+            or log.count("TC segments ") != len(labels) or {k for k, _, _ in segments} != labels):
+        raise RuntimeError("expected one TC counter and segment report per hook and family")
+    events = {}
+    for label, total, submitted, dropped in matched:
+        if int(total) != int(submitted) + int(dropped):
+            raise RuntimeError(f"inconsistent eBPF counters for {label}")
+        events[label] = int(total)
+    grouped = extra = 0
+    for label, count, additional in segments:
+        n, m = int(count), int(additional)
+        if n > events[label] or n > m or (n == 0) != (m == 0):
+            raise RuntimeError(f"inconsistent TC segment counts for {label}")
+        grouped += n
+        extra += m
+    return dict(grouped_skbs=grouped, extra_segments=extra)
+
+
 def capture_summary(args):
     if args.export == "baseline":
         return {}
     log = (args.out / "capture.log").read_text(errors="replace")
-    counters = re.findall(r"matched_packets=(\d+), submitted_events=(\d+), dropped_packets=(\d+)", log)
-    export_bytes = export_path(args).stat().st_size
+    counters = re.findall(TC_COUNTERS, log)
+    base = export_path(args)
+    export = (export_manifest(base) if getattr(args, "rotate_mib", None)
+              else dict(export_bytes=base.stat().st_size))
     verbs = re.search(r"Verbs received_frames=(\d+), processed_packets=(\d+), port_buffer_misses=(\d+)", log)
-    if "Total dropped packets:" not in log or not (counters or verbs) or not export_bytes:
+    if "Total dropped packets:" not in log or not (counters or verbs) or not export["export_bytes"]:
         raise RuntimeError("missing final capture counters or export")
     totals = dict(zip(("matched", "submitted", "ring_dropped"),
                       map(sum, zip(*(map(int, row) for row in counters)))))
     if verbs:
         totals = dict(received_frames=int(verbs[1]), processed_packets=int(verbs[2]),
                       port_buffer_misses=int(verbs[3]))
-    return {**totals, "export_bytes": export_bytes,
+    else:
+        hooks = ("ingress", "egress") if getattr(args, "send_to_peer", False) else ("ingress",)
+        totals.update(tc_segments(log, counters, hooks))
+    return {**totals, **export,
             **json.loads((args.out / "capture-usage.json").read_text())}
 
 
@@ -199,7 +335,9 @@ def run(args):
     tx, rx = args.tx, args.rx
     if tx == rx or any(name not in os.listdir(NET) for name in (tx, rx)):
         raise ValueError("select two distinct host Ethernet interfaces")
+    isolation = {}
     for name in (tx, rx):
+        isolation[name] = check_isolation(name)
         nic = NET / name
         if (nic / "type").read_text().strip() != "1" or (nic / "carrier").read_text().strip() != "1":
             raise ValueError(f"{name} needs an active Ethernet link")
@@ -221,7 +359,8 @@ def run(args):
     mac = (NET / rx / "address").read_text().strip()
     capture = capture_command(args)
     write_json(out / "case.json", {**vars(args), "out": str(out), "target_pps": pps,
-               "frame_bytes_percent": SIZES[args.size], "rx_mac": mac, "kernel": os.uname().release,
+               "isolation": isolation, "frame_bytes_percent": SIZES[args.size],
+               "rx_mac": mac, "kernel": os.uname().release,
                "capture": capture if args.export != "baseline" else [],
                "environment": {k: v for k, v in os.environ.items() if k.startswith("DARKFLOW_")}})
     for name in (tx, rx):
@@ -288,11 +427,14 @@ def main():
     trial.add_argument("--rate", type=float, required=True, choices=RATES)
     trial.add_argument("--size", required=True, choices=SIZES)
     trial.add_argument("--export", required=True, choices=EXPORTS)
-    trial.add_argument("--binary", default="target/release/darkflow")
+    trial.add_argument("--rotate-mib", type=rotation_size, help="soft size target for numbered files")
+    trial.add_argument("--binary", default="target/release/rustiflow")
     trial.add_argument("--seconds", type=int, default=15)
     args = parser.parse_args()
     if args.seconds < 1:
         parser.error("--seconds must be positive")
+    if args.rotate_mib and args.export == "baseline":
+        parser.error("--rotate-mib requires capture output")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     import fcntl
     with open("/run/darkflow-pktgen.lock", "a") as lock:

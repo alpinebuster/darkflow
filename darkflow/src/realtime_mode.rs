@@ -58,9 +58,8 @@ mod tests {
         OutputConfig {
             output,
             export_path: export_path.map(str::to_string),
-            header: false,
-            drop_contaminant_features: false,
             packet_graph,
+            ..OutputConfig::default()
         }
     }
 

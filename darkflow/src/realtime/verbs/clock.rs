@@ -1,14 +1,9 @@
 //! Convert hardware timestamps to UTC with one constant offset per capture.
 //! Sampling age against the same PHC avoids host/NIC drift and leaves IATs
 //! untouched even if the host clock is corrected during a run.
-use std::{
-    fs::{self, File},
-    os::fd::AsRawFd,
-    path::Path,
-};
+use std::{fs::File, os::fd::AsRawFd, path::Path};
 
 use super::super::read_clock_us;
-use anyhow::Context;
 
 pub(super) struct Clock {
     file: File,
@@ -16,11 +11,7 @@ pub(super) struct Clock {
 }
 
 impl Clock {
-    pub(super) fn open(net: &Path) -> anyhow::Result<Self> {
-        let name = fs::read_dir(net.join("device/ptp"))?
-            .next()
-            .context("missing hardware clock")??
-            .file_name();
+    pub(super) fn open(interface: &str, name: &str) -> anyhow::Result<Self> {
         let file = File::open(Path::new("/dev").join(name))?;
         let mut clock = Self { file, offset_us: 0 };
         let mut shortest = i64::MAX;
@@ -35,7 +26,7 @@ impl Clock {
         }
         anyhow::ensure!(shortest < i64::MAX, "could not calibrate hardware clock");
         log::info!(
-            "Hardware clock offset_us={} read_window_us={shortest}",
+            "Hardware clock offset_us={} read_window_us={shortest} interface={interface} clock={name}",
             clock.offset_us
         );
         Ok(clock)

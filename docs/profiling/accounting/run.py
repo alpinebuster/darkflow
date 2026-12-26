@@ -1,4 +1,4 @@
-"""Run from the worktree via topology.sh. All measurements go under target/."""
+"""Run via topology.sh from the repository root."""
 
 import argparse
 import contextlib
@@ -25,6 +25,14 @@ CONFIGS = [
     ("tag", "off", "off"), ("tag", "on", "on"),
     ("stack", "off", "off"), ("stack", "on", "on"),
 ]
+
+
+def campaign(name):
+    if not name or Path(name).name != name or name == "..":
+        raise ValueError("use a new campaign name without path components")
+    path = ROOT / "report/profiling/accounting" / name
+    path.mkdir(parents=True)
+    return path
 
 
 def run(args, timeout=45, **kw):
@@ -95,7 +103,7 @@ def trial(directory, settings, mode, groups, hook="cap0", vlan_accel=None):
     if vlan_accel is not None:
         run(local(SEND, "ethtool", "-K", "send0", "txvlan", vlan_accel, "tx-vlan-stag-hw-insert", vlan_accel))
         run(local(CAP, "ethtool", "-K", "cap0", "rxvlan", vlan_accel, "rx-vlan-stag-hw-parse", vlan_accel))
-    time.sleep(.25)  # let address-change multicast finish before attaching TC
+    time.sleep(.25)  # Allow address-change multicast to settle.
     for ns, dev in ((CAP, "cap0"), (SEND, "send0"), (CAP, "exit0"), (SINK, "sink0")):
         (directory / f"{dev}.features").write_text(run(local(ns, "ethtool", "-k", dev)))
     sender = local(SEND, "taskset", "-c", "4", "python3", HERE / "fixture.py", "send", str(groups))
@@ -144,7 +152,7 @@ def trial(directory, settings, mode, groups, hook="cap0", vlan_accel=None):
         exit_fd = os.pidfd_open(proc.pid)
         stack.callback(os.close, exit_fd)
         if mode == "steps":
-            # Three distinct quiet-boundary samples within one attachment and one file.
+            # Sample quiet boundaries without reattaching.
             phase_start = before
             offers = []
             for phase in range(3):
@@ -197,20 +205,19 @@ def trial(directory, settings, mode, groups, hook="cap0", vlan_accel=None):
     write(directory / "sender.json", offered)
     write(directory / "times.json", dict(sigint_close=close-stop, send_close=close-offered["start"],
                                          cpu_ns_sender_command_to_exit=cpu_to_exit))
-    (directory / "export.tsv").write_text(run([BUILD / "accounting/read_export", parquet]))
+    (directory / "export.tsv").write_text(run([BUILD / "profiling/examples/read_export", parquet]))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("headroom", "maps", "rate", "shape", "paired", "pressure", "background", "vlan", "steps"))
-    parser.add_argument("campaign")
+    parser.add_argument("campaign", help="new directory under report/profiling/accounting")
     parser.add_argument("--groups", type=int, default=1000)
     parser.add_argument("--reps", type=int, default=4)
     args = parser.parse_args()
     if args.groups < 1 or args.reps < 0:
         parser.error("expected positive groups and nonnegative repetitions")
-    out = BUILD / "accounting" / args.campaign
-    out.mkdir()
+    out = campaign(args.campaign)
     for rep in range(args.reps + 1):
         if args.stage == "vlan":
             for vlan in ("tag", "stack"):

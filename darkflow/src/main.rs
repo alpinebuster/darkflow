@@ -6,6 +6,8 @@ mod flow_table;
 #[cfg(target_os = "linux")]
 mod flow_tui;
 mod flows;
+#[cfg(target_os = "linux")]
+mod interfaces;
 mod output;
 mod packet_features;
 mod pcap;
@@ -19,6 +21,7 @@ mod realtime;
 #[cfg(not(target_os = "linux"))]
 #[path = "realtime_stub.rs"]
 mod realtime;
+#[cfg(target_os = "linux")]
 mod realtime_mode;
 mod sequence_fields;
 mod tests;
@@ -30,13 +33,12 @@ use crate::flows::features::biflow::gpu;
 #[cfg(feature = "compact-flow")]
 use crate::flows::rusti_flow::compact::CompactFlow as SelectedRustiFlow;
 #[cfg(not(feature = "compact-flow"))]
-use crate::flows::rusti_flow::RustiFlow as SelectedRustiFlow;
-use crate::pcap::read_pcap_file;
+use crate::flows::rusti_flow::RustiFlow;
+use crate::pcap::CaptureReader;
 use crate::realtime::{handle_realtime, replay_bench};
 use args::{
     Cli, CliCommand, Commands, ConfigFile, ExportConfig, FlowType, OutputConfig, ReplayBenchArgs,
 };
-use clap::Parser;
 use flows::{
     basic_flow::BasicFlow, cidds_flow::CiddsFlow, custom_flow::CustomFlow, dark_flow::Darkflow,
     flow::Flow, lexnet_flow::Lexnetflow, nf_flow::NfFlow, unsw_nb15_flow::UnswNb15Flow,
@@ -44,7 +46,6 @@ use flows::{
 use log::{debug, error, info};
 use output::spawn_output_writer;
 use profiling::ProfilingSession;
-use realtime_mode::{packet_graph_mode, PromiscuousMode};
 use std::time::Instant;
 
 use tui::{launch_tui, Config};
@@ -57,7 +58,6 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
 
     if std::env::args().len() == 1 {
-        // No arguments provided, launch TUI
         let config = launch_tui().await.unwrap_or_else(|e| {
             error!("Error: {:?}", e);
             std::process::exit(1);
@@ -70,49 +70,20 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     } else {
-        let cli = Cli::parse();
-
-        // If a config file is provided, load it
-        let (config, output) = if let Some(config_path) = cli.config_file {
-            // Try to load config from file
-            match confy::load_path::<ConfigFile>(config_path) {
-                Ok(cfg_file) => (cfg_file.config, cfg_file.output),
-                Err(e) => {
-                    error!("Error loading configuration file: {e:?}");
-                    std::process::exit(1);
+        let cli = Cli::from_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
+        match cli.command {
+            CliCommand::Inspect { interfaces, json } => {
+                #[cfg(target_os = "linux")]
+                return interfaces::inspect(interfaces, json);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (interfaces, json);
+                    anyhow::bail!("interface discovery requires Linux")
                 }
             }
-        } else {
-            // No config file: build config from CLI arguments
-            (
-                ExportConfig {
-                    features: cli.features.unwrap(),
-                    active_timeout: cli.active_timeout,
-                    idle_timeout: cli.idle_timeout,
-                    early_export: cli.early_export,
-                    threads: cli.threads,
-                    expiration_check_interval: cli.expiration_check_interval,
-                },
-                OutputConfig {
-                    output: cli.output,
-                    export_path: cli.export_path,
-                    header: cli.header,
-                    drop_contaminant_features: cli.drop_contaminant_features,
-                    packet_graph: cli.packet_graph,
-                },
-            )
-        };
-
-        match cli.command {
-            CliCommand::Capture(command) => {
-                run_with_config(Config {
-                    config,
-                    output,
-                    command,
-                })
-                .await?
-            }
+            CliCommand::Capture(command) => run_capture(cli.settings, command).await?,
             CliCommand::ReplayBench(replay_args) => {
+                let ConfigFile { config, output } = cli.settings.load()?;
                 run_replay_bench(config, output, replay_args).await?
             }
         }
@@ -120,17 +91,56 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Exits when settings that clap and serde cannot check on their own conflict.
-fn exit_on_invalid_export_config(config: &ExportConfig) {
-    if let Some(early_export) = config.early_export {
-        if early_export.get() >= config.active_timeout {
-            error!(
-                "Early export interval ({early_export} s) must be smaller than the active timeout ({} s)",
-                config.active_timeout
+async fn run_capture(settings: args::Settings, command: Commands) -> anyhow::Result<()> {
+    let status = matches!(&command, Commands::Realtime(args) if args.status_json);
+    let result = async {
+        let ConfigFile { config, mut output } = settings.load()?;
+        if status {
+            anyhow::ensure!(
+                !matches!(output.output, args::ExportMethodType::Print) && !output.packet_graph,
+                "--status-json needs file output without a packet graph"
             );
-            std::process::exit(1);
+            output.inputs.push(same_file::Handle::stdout()?.into());
+        }
+        run_with_config(Config {
+            config,
+            output,
+            command,
+        })
+        .await
+    }
+    .await;
+    if status {
+        match &result {
+            Ok(()) => emit_status("finished", serde_json::json!({}))?,
+            Err(error) => {
+                let _ = emit_status("failed", serde_json::json!({"error": format!("{error:#}")}));
+            }
         }
     }
+    result
+}
+
+fn emit_status(event: &str, mut details: serde_json::Value) -> anyhow::Result<()> {
+    use std::io::Write;
+    details["version"] = 1.into();
+    details["event"] = event.into();
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{details}")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn validate_export_config(config: &ExportConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(config.threads != Some(0), "Thread count must be at least 1");
+    if let Some(early_export) = config.early_export {
+        anyhow::ensure!(
+            early_export.get() < config.active_timeout,
+            "Early export interval ({early_export} s) must be smaller than the active timeout ({} s)",
+            config.active_timeout
+        );
+    }
+    Ok(())
 }
 
 async fn run_replay_bench(
@@ -138,7 +148,7 @@ async fn run_replay_bench(
     output: OutputConfig,
     replay_args: ReplayBenchArgs,
 ) -> anyhow::Result<()> {
-    exit_on_invalid_export_config(&config);
+    validate_export_config(&config)?;
     #[cfg(feature = "gpu-fold")]
     let mut gpu = gpu::Session::from_env(config.features)?;
     let result = dispatch_replay(config, output, replay_args).await;
@@ -181,7 +191,7 @@ async fn dispatch_replay(
 }
 
 async fn run_with_config(config: Config) -> anyhow::Result<()> {
-    exit_on_invalid_export_config(&config.config);
+    validate_export_config(&config.config)?;
     #[cfg(feature = "gpu-fold")]
     let mut gpu = gpu::Session::from_env(config.config.features)?;
     let result = dispatch_capture(config).await;
@@ -191,19 +201,10 @@ async fn run_with_config(config: Config) -> anyhow::Result<()> {
 }
 
 async fn dispatch_capture(config: Config) -> anyhow::Result<()> {
-    // Start the selected command
     match config.command {
-        Commands::Realtime {
-            interface,
-            ingress_only,
-            promiscuous,
-        } => {
+        Commands::Realtime(args) => {
             macro_rules! execute_realtime {
                 ($flow_ty:ty) => {{
-                    let packet_graph_mode = packet_graph_mode(&config.output);
-                    let (exporter, output_task) =
-                        spawn_output_writer::<$flow_ty>(config.output, None)?;
-
                     debug!("Starting realtime processing...");
                     let start = Instant::now();
                     let profiling_session = match ProfilingSession::start_from_env("realtime") {
@@ -214,21 +215,12 @@ async fn dispatch_capture(config: Config) -> anyhow::Result<()> {
                         }
                     };
                     let result = handle_realtime::<$flow_ty>(
-                        &interface,
-                        exporter,
+                        &args,
                         resolve_realtime_threads(config.config.threads),
-                        config.config.active_timeout,
-                        config.config.idle_timeout,
-                        config.config.early_export,
-                        config.config.expiration_check_interval,
-                        ingress_only,
-                        PromiscuousMode::from_flag(promiscuous),
-                        packet_graph_mode,
+                        &config.config,
+                        config.output,
                     )
                     .await;
-
-                    // Wait for the output task to finish (flush and close the writer)
-                    output_task.await??;
 
                     if let Some(profiling_session) = profiling_session {
                         if let Err(err) = profiling_session.finish() {
@@ -262,11 +254,14 @@ async fn dispatch_capture(config: Config) -> anyhow::Result<()> {
             }
         }
         Commands::Pcap { path } => {
+            let (capture, input) = CaptureReader::open(&path)?;
+            let mut output = config.output;
+            output.inputs.push(input.into());
             macro_rules! execute_offline {
                 ($flow_ty:ty) => {{
                     let threads = resolve_offline_threads(config.config.threads);
                     let (exporter, output_task) =
-                        spawn_output_writer::<$flow_ty>(config.output, Some(threads))?;
+                        spawn_output_writer::<$flow_ty>(output, Some(threads))?;
 
                     let start = Instant::now();
                     let profiling_session = match ProfilingSession::start_from_env("offline") {
@@ -277,16 +272,16 @@ async fn dispatch_capture(config: Config) -> anyhow::Result<()> {
                         }
                     };
 
-                    let result = read_pcap_file::<$flow_ty>(
-                        &path,
-                        exporter,
-                        threads,
-                        config.config.active_timeout,
-                        config.config.idle_timeout,
-                        config.config.early_export,
-                        config.config.expiration_check_interval,
-                    )
-                    .await;
+                    let result = capture
+                        .process::<$flow_ty>(
+                            exporter,
+                            threads,
+                            config.config.active_timeout,
+                            config.config.idle_timeout,
+                            config.config.early_export,
+                            config.config.expiration_check_interval,
+                        )
+                        .await;
 
                     // Finish the valid prefix before reporting a read error.
                     output_task.await??;

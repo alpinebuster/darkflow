@@ -20,14 +20,14 @@ use parquet::{
         properties::{EnabledStatistics, WriterProperties},
         writer::{SerializedFileWriter, SerializedPageWriter, TrackedWrite},
     },
-    schema::types::ColumnDescPtr,
+    schema::types::{ColumnDescPtr, TypePtr},
 };
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
 
-use super::{project, FlowExporter, ShardOutput};
+use super::{project, ExportDestination, FlowExporter, Member, Rotation, Series, ShardOutput};
 use crate::{
     export_profile,
     flow_key::write_address,
@@ -37,8 +37,7 @@ use crate::{
     },
 };
 
-// Start compression early on short captures, then amortize column metadata
-// and encoder setup across larger groups in sustained exports.
+// Smaller first group reduces startup latency.
 const FIRST_GROUP_ROWS: usize = 512;
 const MAX_GROUP_ROWS: usize = 4096;
 
@@ -87,8 +86,7 @@ impl Column {
     }
 }
 
-// Export projections have fixed arity and Rust types for each feature set.
-// Visit one empty flow at startup so even a zero-record file has its schema.
+// Fixed field order and types allow schema inference even on empty input.
 #[derive(Default)]
 struct Layout {
     types: Vec<DataType>,
@@ -110,8 +108,6 @@ impl Record for Layout {
 struct BatchRow<'a>(std::slice::IterMut<'a, Column>);
 
 impl Record for BatchRow<'_> {
-    // At each field call the Value variant is known. Fold it away instead
-    // of dispatching on a dynamic type for every numeric measurement.
     #[inline(always)]
     fn append(&mut self, value: Value<'_>) {
         match (self.0.next(), value) {
@@ -192,6 +188,14 @@ pub struct Exporter<T> {
 }
 
 impl<T: Flow> Exporter<T> {
+    pub(super) fn is_closed(&self) -> bool {
+        self.jobs.is_closed()
+    }
+
+    pub(super) async fn closed(&self) {
+        self.jobs.closed().await
+    }
+
     pub(super) fn output(&self) -> ShardOutput<T> {
         let mut shard = Shard {
             exporter: self.clone(),
@@ -203,8 +207,7 @@ impl<T: Flow> Exporter<T> {
             return ShardOutput::Parquet(shard);
         };
 
-        // One FIFO per table preserves row order and bounds the extra flows
-        // in memory. The shard holds the writer open until the queue drains.
+        // Each FIFO holds its writer open until the last row drains.
         let (input, mut queue) = mpsc::channel(capacity);
         tokio::spawn(async move {
             while let Some(work) = queue.recv().await {
@@ -249,8 +252,7 @@ impl<T> Queued<T> {
         if !self.pending {
             return;
         }
-        // Acknowledge once every preceding row has reached the group writer.
-        // Cancellation must leave the producer marked as incomplete.
+        // Keep pending set until the projection worker submits every preceding row.
         let (ack, done) = oneshot::channel();
         if self.input.send(Projection::Flush(ack)).await.is_ok() && done.await.is_ok() {
             self.pending = false;
@@ -296,9 +298,7 @@ impl<T: Flow> Shard<T> {
             return;
         }
         let encoder = self.exporter.encoder.clone();
-        // Reserve before spawning so a slow disk bounds both work and memory.
-        // Sending the handle here preserves each shard's row order even when
-        // later compression jobs finish first.
+        // Reserve before spawning to bound work and preserve per-shard order.
         if let Ok(permit) = self.exporter.jobs.reserve().await {
             let full = std::mem::take(&mut self.columns);
             permit.send(tokio::task::spawn_blocking(move || {
@@ -308,7 +308,6 @@ impl<T: Flow> Shard<T> {
                 Ok(group)
             }));
         } else {
-            // The writer returns the underlying error to the CLI.
             self.columns.clear();
         }
         self.rows = 0;
@@ -324,8 +323,22 @@ impl<T> Drop for Shard<T> {
     }
 }
 
+impl Member for SerializedFileWriter<File> {
+    fn bytes(&self) -> u64 {
+        self.bytes_written() as u64
+    }
+
+    fn finish(mut self) -> Result<()> {
+        SerializedFileWriter::finish(&mut self)?;
+        self.inner().sync_output()?;
+        export_profile::record_file_bytes(self.bytes_written());
+        Ok(())
+    }
+}
+
 fn write_groups(
-    mut file: SerializedFileWriter<File>,
+    mut files: Series<SerializedFileWriter<File>>,
+    schema: TypePtr,
     mut jobs: mpsc::Receiver<GroupJob>,
     encoder: Arc<Encoder>,
 ) -> Result<()> {
@@ -338,11 +351,23 @@ fn write_groups(
             continue;
         }
         let start = Instant::now();
-        let mut group = file.next_row_group()?;
-        for column in encoded.columns {
-            group.append_column(&encoded.bytes, column)?;
-        }
-        group.close()?;
+        files.write(
+            |file| {
+                Ok(SerializedFileWriter::new(
+                    file,
+                    schema.clone(),
+                    encoder.properties.clone(),
+                )?)
+            },
+            |file| {
+                let mut group = file.next_row_group()?;
+                for column in encoded.columns {
+                    group.append_column(&encoded.bytes, column)?;
+                }
+                group.close()?;
+                Ok(())
+            },
+        )?;
         export_profile::record_write(start.elapsed());
     }
     let start = Instant::now();
@@ -350,14 +375,14 @@ fn write_groups(
         !encoder.interrupted.load(Ordering::Relaxed),
         "Parquet shard stopped before its final flush"
     );
-    file.finish()?;
+    files.finish()?;
     export_profile::record_write(start.elapsed());
-    export_profile::record_file_bytes(file.bytes_written());
     Ok(())
 }
 
 pub(super) fn spawn<T: Flow>(
     file: File,
+    rotation: Option<Rotation>,
     headers: &str,
     clean: bool,
     projection_capacity: Option<usize>,
@@ -379,8 +404,7 @@ pub(super) fn spawn<T: Flow>(
         .map(|(name, ty)| Field::new(name, ty, false))
         .collect();
     let schema = Schema::new(fields);
-    // Keep row-group min/max for predicate pushdown. These short, flat chunks
-    // typically contain one data page, so page-level indexes duplicate it.
+    // Groups usually fit one page, making page indexes redundant.
     let mut properties = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .set_dictionary_enabled(false)
@@ -401,17 +425,18 @@ pub(super) fn spawn<T: Flow>(
     add_encoded_arrow_schema_to_metadata(&schema, &mut properties);
     let properties = Arc::new(properties);
     let physical = ArrowSchemaConverter::new().convert(&schema)?;
-    let file = SerializedFileWriter::new(file, physical.root_schema_ptr(), properties.clone())?;
+    let root = physical.root_schema_ptr();
+    let file = SerializedFileWriter::new(file, root.clone(), properties.clone())?;
+    let files = Series::new(file, rotation);
     let encoder = Arc::new(Encoder {
         descriptors: physical.columns().to_vec(),
         properties,
         interrupted: AtomicBool::new(false),
     });
-    // At most one queued group per available CPU, plus the group being written.
     let (jobs, receiver) = mpsc::channel(num_cpus::get());
     let writer = {
         let encoder = encoder.clone();
-        tokio::task::spawn_blocking(move || write_groups(file, receiver, encoder))
+        tokio::task::spawn_blocking(move || write_groups(files, root, receiver, encoder))
     };
     let exporter = Exporter::<T> {
         projection_capacity,
@@ -433,8 +458,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_shard_cannot_finalize_a_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flows.parquet");
+        let (file, rotation) = Rotation::open(path.to_str().unwrap(), 1).unwrap();
         let (exporter, writer) = spawn::<BasicFlow>(
-            tempfile::tempfile().unwrap(),
+            file,
+            Some(rotation),
             &BasicFlow::get_features(),
             false,
             None,
@@ -448,6 +477,51 @@ mod tests {
         drop(shard);
         drop(exporter);
         assert!(writer.await.unwrap().is_err());
+        assert!(dir.path().join("flows.000001.parquet.partial").is_file());
+        assert!(!dir.path().join("flows.000001.parquet").exists());
+    }
+
+    #[tokio::test]
+    async fn each_rotated_parquet_group_has_a_complete_schema_and_footer() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flows.parquet");
+        let (file, rotation) = Rotation::open(path.to_str().unwrap(), 1).unwrap();
+        let (exporter, writer) = spawn::<BasicFlow>(
+            file,
+            Some(rotation),
+            &BasicFlow::get_features(),
+            false,
+            Some(1),
+        )
+        .unwrap();
+        let mut shard = exporter.shard_output();
+        let ip = Ipv4Addr::LOCALHOST.into();
+        for i in 0..FIRST_GROUP_ROWS + 1 {
+            shard
+                .export(BasicFlow::new(None, ip, 9, ip, 13, 17, i as i64))
+                .await;
+        }
+        shard.flush().await;
+        drop(shard);
+        drop(exporter);
+        writer.await.unwrap().unwrap();
+        for (index, expected) in [(1, FIRST_GROUP_ROWS), (2, 1)] {
+            let file = File::open(dir.path().join(format!("flows.{index:06}.parquet"))).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+            let fields: Vec<_> = reader
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            assert_eq!(fields.join(","), BasicFlow::get_features());
+            assert_eq!(
+                reader.metadata().file_metadata().num_rows(),
+                expected as i64
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -457,6 +531,7 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         let (exporter, writer) = spawn::<BasicFlow>(
             file.try_clone().unwrap(),
+            None,
             &BasicFlow::get_features(),
             false,
             Some(1),
@@ -497,6 +572,7 @@ mod tests {
     async fn dropping_unacknowledged_rows_fails_even_for_an_exact_group() {
         let (exporter, writer) = spawn::<BasicFlow>(
             tempfile::tempfile().unwrap(),
+            None,
             &BasicFlow::get_features(),
             false,
             Some(1),

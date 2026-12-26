@@ -1,10 +1,10 @@
 // Tier 2 Ethernet source for an isolated test cable.
-// Randomized flows with batched doorbells. Stream TX assigns each flow to one worker.
 #define _GNU_SOURCE
 #include "stream_packet.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <infiniband/verbs.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -13,8 +13,10 @@
 #include <string.h>
 #include <time.h>
 
-enum { BATCH = 32, DEPTH = 1024, MAX_WORKERS = 32 };
-#ifdef DARKFLOW_EMPW
+enum { BATCH = 32, DEPTH = 1024, MAX_WORKERS = 32, MAX_SECONDS = 3600, MAX_PPS = 1200000000 };
+_Static_assert((uint64_t)MAX_PPS * MAX_SECONDS + MAX_WORKERS * BATCH <=
+               (UINT64_C(1) << TAG_ORDINAL_BITS), "fixed UDP tags must cover the entire run");
+#ifdef RUSTIFLOW_EMPW
 #include "empw.h"
 #else
 enum { FRAMES_PER_WQE = 1 };
@@ -25,7 +27,8 @@ struct worker {
     struct ibv_qp *qp;
     uint64_t *counts;
     uint64_t *eligible;
-    uint64_t sent, finish;
+    uint64_t sent, completed, completion_events;
+    uint64_t finish, drain_ns;
     unsigned cpu, rng;
     pthread_t thread;
 #ifdef DARKFLOW_EMPW
@@ -36,6 +39,7 @@ struct worker {
 static struct worker workers[MAX_WORKERS];
 static struct ibv_mr *mr;
 static unsigned size, stride, flows, templates, nworkers, seconds;
+static unsigned hot_percent;
 static enum packet_profile profile;
 static unsigned session_packets = SESSION_PACKETS;
 static enum window_profile windows;
@@ -50,6 +54,7 @@ static const char *const option_names[] = {
 static int tagged;
 static struct ether_header eth;
 static uint64_t *payloads;
+static struct tagged_udp *udp_headers;
 static unsigned mix[100];
 static uint64_t pps, bytes_per_second, start;
 static pthread_barrier_t ready;
@@ -67,15 +72,88 @@ static uint64_t now(void) {
 
 static unsigned number(const char *text, unsigned min, unsigned max) {
     char *end;
+    errno = 0;
     unsigned long val = strtoul(text, &end, 10);
-    if (!text[0] || *end || val < min || val > max) {
+    if (errno || *text < '0' || *text > '9' || *end || val < min || val > max) {
         fprintf(stderr, "invalid argument: %s\n", text);
         exit(1);
     }
     return val;
 }
 
-// Parse the controller's Ethernet lengths including FCS and packet shares.
+// A limit may apply to an ancestor while this worker's cgroup is unlimited.
+static uint64_t cgroup_room(const char *root, const char *group, uint64_t available) {
+    for (int n = strlen(group);; ) {
+        char path[PATH_MAX + 64];
+        int len = snprintf(path, sizeof(path), "%s%.*s", root, n, group);
+        if (len < 0 || (size_t)len + sizeof("/memory.current") > sizeof(path)) return 0;
+        strcpy(path + len, "/memory.max");
+        FILE *file = fopen(path, "r");
+        if (file) {
+            uint64_t limit, used;
+            int finite = fscanf(file, "%" SCNu64, &limit) == 1;
+            fclose(file);
+            if (finite) {
+                strcpy(path + len, "/memory.current");
+                file = fopen(path, "r");
+                if (!file) return 0;
+                int ok = fscanf(file, "%" SCNu64, &used) == 1;
+                fclose(file);
+                if (!ok || used >= limit) return 0;
+                if (limit - used < available) available = limit - used;
+            }
+        } else if (errno != ENOENT) {
+            return 0;
+        }
+        if (!n) return available;
+        while (n && group[--n] != '/') {}
+    }
+}
+
+static uint64_t available_memory(void) {
+    char line[PATH_MAX];
+    uint64_t kib = 0;
+    FILE *file = fopen("/proc/meminfo", "r");
+    if (!file) die("read /proc/meminfo");
+    while (fgets(line, sizeof(line), file))
+        if (sscanf(line, "MemAvailable: %" SCNu64, &kib) == 1) break;
+    fclose(file);
+    uint64_t available = kib * 1024;
+    file = fopen("/proc/self/cgroup", "r");
+    if (file) {
+        while (fgets(line, sizeof(line), file)) {
+            if (strncmp(line, "0::/", 4)) continue;
+            char *end = strchr(line, '\n');
+            if (!end) {
+                available = 0;
+                break;
+            }
+            *end = 0;
+            const char *group = strstr(line, "/..") ? "" : line + 3;
+            available = cgroup_room("/sys/fs/cgroup", group, available);
+            break;
+        }
+        fclose(file);
+    }
+    return available;
+}
+
+static uint64_t allocation_budget(uint64_t available) {
+    uint64_t cap = UINT64_C(12) << 30;
+    if (cap > SIZE_MAX) cap = SIZE_MAX;
+    return available / 3 < cap ? available / 3 : cap;
+}
+
+static uint64_t allocation_bytes(size_t slots, int dynamic) {
+    uint64_t bytes = (uint64_t)slots * stride + (uint64_t)nworkers * templates * sizeof(uint64_t);
+    if (dynamic) bytes += templates * sizeof(*payloads);
+    else if (tagged) bytes += flows * sizeof(*udp_headers);
+    if (profile == MIXED_SESSIONS)
+        bytes += nworkers * (flows / nworkers + 1) * sizeof(uint64_t);
+    return bytes;
+}
+
+// Controller lengths include FCS.
 static void parse_mix(char *text) {
     unsigned used = 0;
     for (char *item = strtok(text, ","); item; item = strtok(NULL, ",")) {
@@ -97,7 +175,6 @@ static void parse_mix(char *text) {
         exit(1);
     }
     if (size < max_stream_header(options)) size = max_stream_header(options);
-    // When control packets replace data, pace the actual Ethernet bytes.
     uint64_t total = 0;
     for (unsigned i = 0; i < used; i++)
         total += mix[i] + 24; // FCS, preamble and interframe gap
@@ -110,6 +187,17 @@ static inline uint32_t random_value(uint32_t *state) {
     x ^= x >> 17;
     x ^= x << 5;
     return *state = x;
+}
+
+static uint32_t worker_seed(unsigned worker, uint32_t seed) {
+    if (!seed) return 0x9e3779b9u * (worker + 1);
+    return 1 + (seed - 1 + UINT64_C(0x9e3779b9) * worker) % UINT32_MAX;
+}
+
+// Xorshift32 visits 1..UINT32_MAX. Partition the remaining values evenly.
+static inline unsigned hot_tuple(uint32_t choice, uint32_t cutoff, unsigned count) {
+    if (choice <= cutoff) return 0;
+    return 1 + (uint64_t)(choice - cutoff - 1) * (count - 1) / (UINT32_MAX - cutoff);
 }
 
 static void setup(struct worker *w, struct ibv_pd *pd) {
@@ -139,27 +227,39 @@ static void setup(struct worker *w, struct ibv_pd *pd) {
     }
 }
 
-static void reap(struct worker *w, unsigned *outstanding, uint64_t deadline) {
+// A signaled completion retires the ordered batch on this QP, without proving delivery.
+static int retire(struct worker *w, const struct ibv_wc *wc) {
+    if (wc->status != IBV_WC_SUCCESS || wc->wr_id != w->completed + BATCH ||
+        wc->wr_id > w->sent)
+        return 0;
+    w->completed = wc->wr_id;
+    w->completion_events++;
+    return 1;
+}
+
+static void reap(struct worker *w, uint64_t deadline) {
     struct ibv_wc wc[16];
     int n = ibv_poll_cq(w->cq, 16, wc);
     if (n < 0 || (!n && now() > deadline)) {
-        fprintf(stderr, "TX completion failure or timeout\n");
+        fprintf(stderr, "TX completion %s on CPU %u, completed %" PRIu64 ", sent %" PRIu64 "\n",
+                n < 0 ? "poll failed" : "timeout", w->cpu, w->completed, w->sent);
         exit(1);
     }
     for (int i = 0; i < n; i++) {
-        if (wc[i].status != IBV_WC_SUCCESS) {
-            fprintf(stderr, "TX error: %s\n", ibv_wc_status_str(wc[i].status));
+        if (!retire(w, &wc[i])) {
+            fprintf(stderr, "invalid TX completion on CPU %u: %s, ID %" PRIu64
+                            ", completed %" PRIu64 ", sent %" PRIu64 "\n",
+                    w->cpu, ibv_wc_status_str(wc[i].status), wc[i].wr_id,
+                    w->completed, w->sent);
             exit(1);
         }
-#ifdef DARKFLOW_EMPW
-        w->empw.completed += BATCH;
-        if (wc[i].wr_id != w->empw.completed || *outstanding < BATCH) {
-            fprintf(stderr, "mismatched eMPW completion\n");
-            exit(1);
-        }
-#endif
-        *outstanding -= BATCH;
     }
+}
+
+// At most DEPTH sends can be outstanding, retired in BATCH order.
+static inline uint8_t *packet_slot(unsigned worker, uint64_t position) {
+    size_t slot = worker * DEPTH + position % DEPTH;
+    return (uint8_t *)mr->addr + stride * slot;
 }
 
 static void *send_loop(void *arg) {
@@ -181,14 +281,12 @@ static void *send_loop(void *arg) {
                                      .next = i == BATCH - 1 ? NULL : &wr[i + 1]};
     }
 #endif
-    // The main thread sets the common start after every worker has pinned.
     pthread_barrier_wait(&ready);
     pthread_barrier_wait(&ready);
     uint64_t end = start + (uint64_t)seconds * 1000000000;
     uint64_t deadline = end + 2000000000;
-    // The last signaled WR in each ordered batch retires the preceding ones.
-    unsigned outstanding = 0;
     uint32_t x = w->rng;
+    uint32_t cutoff = (uint64_t)UINT32_MAX * hot_percent / 100;
     unsigned worker = w - workers;
     unsigned first = flows * worker / nworkers;
     unsigned owned = flows * (worker + 1) / nworkers - first;
@@ -199,20 +297,24 @@ static void *send_loop(void *arg) {
         uint64_t units = profile == MIXED_SESSIONS ? wire : w->sent;
         uint64_t rate = profile == MIXED_SESSIONS ? bytes_per_second : pps;
         uint64_t target = start + ((__uint128_t)units * nworkers * 1000000000) / rate;
-        while (outstanding >= DEPTH)
-            reap(w, &outstanding, deadline);
+        while (w->sent - w->completed >= DEPTH)
+            reap(w, deadline);
         uint64_t t;
         while ((t = now()) < target && t < end) {
         }
         if (t >= end) break;
-        for (unsigned i = 0; i < BATCH; i++) {
+        if (cutoff) {
+            for (unsigned i = 0; i < BATCH; i++) {
+                unsigned id = hot_tuple(random_value(&x), cutoff, flows);
+                w->counts[id]++;
+                scatter[i].addr = (uintptr_t)mr->addr + (size_t)stride * id;
+            }
+        } else for (unsigned i = 0; i < BATCH; i++) {
             uint64_t choice = random_value(&x);
             if (payloads) {
                 unsigned pick = (choice * (2 * owned)) >> 32;
                 if (w->eligible) {
-                    // A control exchange needs time between opposite directions.
-                    // Exclude the last few tuples, keeping at least half the
-                    // worker's partition eligible even on very small runs.
+                    // Space opposite directions while retaining half the partition.
                     uint64_t position = w->sent + i;
                     while (w->eligible[pick / 2] > position)
                         pick = ((uint64_t)random_value(&x) * (2 * owned)) >> 32;
@@ -231,10 +333,7 @@ static void *send_loop(void *arg) {
                     seg = (struct segment){bytes, reverse, 1 + payloads[id + reverse * flows],
                                            1 + payloads[id + (1 - reverse) * flows], TH_ACK};
                 }
-                // At most DEPTH sends can be outstanding, retired in BATCH
-                // order. A slot is never rewritten before its completion.
-                unsigned slot = worker * DEPTH + (w->sent + i) % DEPTH;
-                uint8_t *frame = (uint8_t *)mr->addr + (size_t)stride * slot;
+                uint8_t *frame = packet_slot(worker, w->sent + i);
                 unsigned index = id + seg.reverse * flows;
                 unsigned length;
                 if (options == NO_OPTIONS) {
@@ -254,7 +353,13 @@ static void *send_loop(void *arg) {
             } else {
                 unsigned id = (choice * templates) >> 32;
                 w->counts[id]++;
-                scatter[i].addr = (uintptr_t)mr->addr + (size_t)stride * id;
+                if (udp_headers) {
+                    uint8_t *frame = packet_slot(worker, w->sent + i);
+                    tag_udp(frame, &udp_headers[id], id, (w->sent + i) * nworkers + worker);
+                    scatter[i].addr = (uintptr_t)frame;
+                } else {
+                    scatter[i].addr = (uintptr_t)mr->addr + (size_t)stride * id;
+                }
             }
         }
 #ifdef DARKFLOW_EMPW
@@ -264,14 +369,20 @@ static void *send_loop(void *arg) {
             die("post eMPW");
         }
 #else
-        if (ibv_post_send(w->qp, wr, &bad)) die("post send");
+        wr[BATCH - 1].wr_id = w->sent + BATCH;
+        int rc = ibv_post_send(w->qp, wr, &bad);
+        if (rc) {
+            errno = rc;
+            die("post send");
+        }
 #endif
         w->sent += BATCH;
-        outstanding += BATCH;
     }
-    while (outstanding)
-        reap(w, &outstanding, deadline);
+    uint64_t drain_start = now();
+    while (w->sent != w->completed)
+        reap(w, deadline);
     w->finish = now();
+    w->drain_ns = w->finish - drain_start;
     return NULL;
 }
 
@@ -288,21 +399,47 @@ int main(int argc, char **argv) {
     if (argc < 9 || argc > 16 + MAX_WORKERS) {
         fprintf(stderr, "verbs_tx DEVICE SRC_MAC DST_MAC FRAME_BYTES FLOWS PPS SECONDS "
                         "[tcp-pairs|mixed-pairs|mixed-streams|mixed-sessions] [--tagged] "
-                        "[--session-packets N] [--windows PROFILE] [--tcp-options PROFILE] CPU...\n");
+                        "[--session-packets N] [--windows PROFILE] [--tcp-options PROFILE] CPU...\n"
+                        "Untagged fixed UDP accepts [--seed 1..4294967295] "
+                        "[--hot-percent 1..99] before CPU IDs.\n");
         return 2;
     }
     mac(argv[2], eth.ether_shost);
     mac(argv[3], eth.ether_dhost);
     flows = number(argv[5], 1, MAX_FLOWS);
-    pps = number(argv[6], 1, 1200000000);
-    seconds = number(argv[7], 1, 300);
+    pps = number(argv[6], 1, MAX_PPS);
+    seconds = number(argv[7], 1, MAX_SECONDS);
     if (!strcmp(argv[8], "tcp-pairs")) profile = TCP_PAIRS;
     if (!strcmp(argv[8], "mixed-pairs")) profile = MIXED_PAIRS;
     if (!strcmp(argv[8], "mixed-streams")) profile = MIXED_STREAMS;
     if (!strcmp(argv[8], "mixed-sessions")) profile = MIXED_SESSIONS;
     int dynamic = profile == MIXED_STREAMS || profile == MIXED_SESSIONS;
     unsigned first_cpu = profile == UDP ? 8 : 9;
-    if (dynamic && first_cpu < (unsigned)argc && !strcmp(argv[first_cpu], "--tagged")) {
+    uint32_t seed = 0;
+    while (first_cpu < (unsigned)argc) {
+        const char *option = argv[first_cpu];
+        int set_seed = !strcmp(option, "--seed");
+        if (!set_seed && strcmp(option, "--hot-percent")) break;
+        if (profile != UDP || first_cpu + 1 >= (unsigned)argc || (set_seed ? seed : hot_percent)) {
+            fprintf(stderr, "%s requires one value and untagged fixed UDP\n", option);
+            return 2;
+        }
+        if (set_seed)
+            seed = number(argv[first_cpu + 1], 1, UINT32_MAX);
+        else {
+            if (flows < 2) {
+                fputs("--hot-percent requires at least two tuples\n", stderr);
+                return 2;
+            }
+            hot_percent = number(argv[first_cpu + 1], 1, 99);
+        }
+        first_cpu += 2;
+    }
+    if ((dynamic || profile == UDP) && first_cpu < (unsigned)argc && !strcmp(argv[first_cpu], "--tagged")) {
+        if (seed || hot_percent) {
+            fputs("--seed and --hot-percent require untagged fixed UDP\n", stderr);
+            return 2;
+        }
         tagged = 1;
         first_cpu++;
     }
@@ -352,14 +489,22 @@ int main(int argc, char **argv) {
         return 2;
     for (unsigned i = 0; i < nworkers; i++)
         workers[i].cpu = number(argv[first_cpu + i], 0, CPU_SETSIZE - 1);
-    // At least 84 wire bytes per frame, plus at most one final batch per
-    // worker. Also guard direct invocations above the controller's 800 Gb/s.
-    uint64_t packet_bound = bytes_per_second * seconds / (ETH_ZLEN + 24) + nworkers * BATCH;
+    // Budget 84 wire bytes minimum and one final batch per worker.
+    uint64_t packet_bound = profile == MIXED_SESSIONS ? bytes_per_second * seconds / (ETH_ZLEN + 24)
+                                                     : pps * seconds;
+    packet_bound += nworkers * BATCH;
     if (tagged && packet_bound > (UINT64_C(1) << TAG_ORDINAL_BITS)) {
         fprintf(stderr, "requested traffic could overflow the packet tag\n");
         return 2;
     }
     templates = flows * (profile == UDP ? 1 : 2);
+    size_t slots = dynamic || tagged ? nworkers * DEPTH : templates;
+    uint64_t needed = allocation_bytes(slots, dynamic), budget = allocation_budget(available_memory());
+    if (needed > budget) {
+        fprintf(stderr, "TX buffers need %" PRIu64 " bytes, budget %" PRIu64
+                        " bytes. Reduce flows, frame size or workers.\n", needed, budget);
+        return 2;
+    }
     struct ibv_device **devices = ibv_get_device_list(NULL);
     if (!devices) die("device list");
     struct ibv_context *ctx = NULL;
@@ -373,12 +518,15 @@ int main(int argc, char **argv) {
     ibv_free_device_list(devices);
     struct ibv_pd *pd = ibv_alloc_pd(ctx);
     if (!pd) die("pd");
-    size_t slots = dynamic ? nworkers * DEPTH : templates;
     uint8_t *buffer = calloc(slots, stride);
     if (!buffer) die("packets");
     if (dynamic) {
         payloads = calloc(templates, sizeof(uint64_t));
         if (!payloads) die("payload counters");
+    } else if (tagged) {
+        udp_headers = calloc(flows, sizeof(*udp_headers));
+        if (!udp_headers) die("UDP templates");
+        for (unsigned i = 0; i < flows; i++) prepare_udp(&udp_headers[i], eth, i, size);
     } else {
         for (unsigned i = 0; i < templates; i++)
             build_frame(buffer + i * (size_t)stride, eth, profile, i % flows,
@@ -393,7 +541,7 @@ int main(int argc, char **argv) {
     }
     for (unsigned i = 0; i < nworkers; i++) {
         struct worker *w = &workers[i];
-        w->rng = 0x9e3779b9u * (i + 1);
+        w->rng = worker_seed(i, seed);
         setup(w, pd);
         err = pthread_create(&w->thread, NULL, send_loop, w);
         if (err) {
@@ -410,7 +558,7 @@ int main(int argc, char **argv) {
     }
     start = now() + 10000000;
     pthread_barrier_wait(&ready);
-    uint64_t finish = 0, sent = 0;
+    uint64_t finish = 0, sent = 0, completed = 0, events = 0, drain_ns = 0;
     for (unsigned i = 0; i < nworkers; i++) {
         struct worker *w = &workers[i];
         err = pthread_join(w->thread, NULL);
@@ -419,25 +567,52 @@ int main(int argc, char **argv) {
             die("join");
         }
         if (w->finish > finish) finish = w->finish;
+        if (w->drain_ns > drain_ns) drain_ns = w->drain_ns;
         sent += w->sent;
+        completed += w->completed;
+        events += w->completion_events;
         if (i)
             for (unsigned j = 0; j < templates; j++)
                 workers[0].counts[j] += w->counts[j];
         ibv_destroy_qp(w->qp);
         ibv_destroy_cq(w->cq);
     }
-    printf("{\"sent\":%" PRIu64 ",\"seconds\":%.9f,\"errors\":0,\"post_batch\":%d,"
+    uint64_t generated = 0;
+    for (unsigned j = 0; j < templates; j++) generated += workers[0].counts[j];
+    if (generated != sent || completed != sent || events * BATCH != sent) {
+        fprintf(stderr, "inconsistent TX accounting\n");
+        return 1;
+    }
+    if (profile == MIXED_SESSIONS)
+        printf("{\"requested\":null,\"requested_wire_bytes\":%" PRIu64, bytes_per_second * seconds);
+    else
+        printf("{\"requested\":%" PRIu64, pps * seconds);
+    if (seed) printf(",\"seed\":%" PRIu32, seed);
+    if (hot_percent) printf(",\"hot_percent\":%u", hot_percent);
+    if (udp_headers) printf(",\"udp_worker_tags\":true,\"frame_bytes\":%u", size + 4);
+    printf(",\"generated\":%" PRIu64 ",\"completed\":%" PRIu64 ",\"completion_events\":%" PRIu64
+           ",\"start_ns\":%" PRIu64 ",\"finish_ns\":%" PRIu64 ",\"drain_ns\":%" PRIu64
+           ",\"workers\":[", generated, completed, events, start, finish, drain_ns);
+    for (unsigned i = 0; i < nworkers; i++) {
+        const struct worker *w = &workers[i];
+        printf("%s{\"cpu\":%u,\"sent\":%" PRIu64 ",\"completed\":%" PRIu64
+               ",\"drain_ns\":%" PRIu64 "}", i ? "," : "", w->cpu, w->sent, w->completed, w->drain_ns);
+    }
+    printf("],\"sent\":%" PRIu64 ",\"seconds\":%.9f,\"errors\":0,\"post_batch\":%d,"
            "\"frames_per_wqe\":%d,\"tagged\":%s,\"session_packets\":%u,\"windows\":\"%s\","
            "\"tcp_options\":\"%s\",\"counts\":[",
            sent, (finish - start) * 1e-9, BATCH, FRAMES_PER_WQE, tagged ? "true" : "false",
            profile == MIXED_SESSIONS ? session_packets : 0, window_names[windows], option_names[options]);
     for (unsigned j = 0; j < templates; j++)
         printf("%s%" PRIu64, j ? "," : "", workers[0].counts[j]);
-    if (payloads) {
+    if (payloads || udp_headers) {
         printf("],\"payload_bytes\":[");
-        for (unsigned i = 0; i < templates; i++)
-            printf("%s%" PRIu64, i ? "," : "", payloads[i]);
+        for (unsigned i = 0; i < templates; i++) {
+            uint64_t bytes = payloads ? payloads[i] : workers[0].counts[i] * (size - UDP4_HEADER);
+            printf("%s%" PRIu64, i ? "," : "", bytes);
+        }
         free(payloads);
+        free(udp_headers);
     }
     puts("]}");
     for (unsigned i = 0; i < nworkers; i++) {

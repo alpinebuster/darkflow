@@ -1,9 +1,3 @@
-//! Adversarial scenarios built from synthetic eBPF events.
-//!
-//! Live capture drains ingress and egress from separate rings, so the shard
-//! sees the two directions of one biflow interleaved in whatever order the
-//! drain tasks happen to deliver. These tests feed decoded events to a flow
-//! table in such orders, for IPv4 and IPv6 alike.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -14,7 +8,7 @@ mod tests {
     use crate::{
         flow_table::FlowTable,
         flows::{basic_flow::TcpCloseStyle, rusti_flow::RustiFlow, util::FlowExpireCause},
-        packet_features::{PacketFeatures, ACK_FLAG, FIN_FLAG, PSH_FLAG, SYN_FLAG},
+        packet_features::{PacketFeatures, ACK_FLAG, FIN_FLAG, PSH_FLAG, RST_FLAG, SYN_FLAG},
     };
 
     const REALTIME_OFFSET_US: i64 = 1_700_000_000_000_000;
@@ -36,7 +30,7 @@ mod tests {
     }
     use Direction::{ClientToServer, ServerToClient};
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     struct Segment {
         timestamp_us: i64,
         direction: Direction,
@@ -64,8 +58,6 @@ mod tests {
         }
     }
 
-    /// Encodes a TCP segment like the eBPF programs and decodes it like the
-    /// realtime drain tasks.
     fn decode(family: Family, segment: &Segment) -> PacketFeatures {
         let (source_port, destination_port) = match segment.direction {
             ClientToServer => (CLIENT_PORT, SERVER_PORT),
@@ -136,7 +128,6 @@ mod tests {
         decode(family, &segment(0, ClientToServer, 0, 0, 0, 0)).source_ip
     }
 
-    /// What the scenarios assert about each exported flow.
     #[derive(Debug, PartialEq)]
     struct FlowSummary {
         source_ip: IpAddr,
@@ -162,8 +153,6 @@ mod tests {
         }
     }
 
-    /// Feeds the segments in the given arrival order, then shuts the table
-    /// down at the latest timestamp seen.
     async fn run(family: Family, arrivals: &[Segment]) -> Vec<RustiFlow> {
         let (tx, mut rx) = mpsc::channel::<RustiFlow>(arrivals.len() + 1);
         let mut flow_table = FlowTable::new(3600, 120, None, tx, 60);
@@ -183,8 +172,6 @@ mod tests {
         flows
     }
 
-    /// SYN handshake, one request and one response, then a four-segment close
-    /// initiated by the client: FIN, ACK, FIN, ACK.
     fn clean_connection(client_isn: u32, server_isn: u32) -> Vec<Segment> {
         let c = |offset: u32| client_isn.wrapping_add(offset);
         let s = |offset: u32| server_isn.wrapping_add(offset);
@@ -202,8 +189,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_needs_a_peer_ack_within_the_syn_sequence_space() {
+        for family in FAMILIES {
+            for client in [0_u32, u32::MAX, u32::MAX - 8] {
+                for (bytes, acknowledged) in [
+                    (0, 0),
+                    (0, 1),
+                    (0, 2),
+                    (8, 0),
+                    (8, 1),
+                    (8, 5),
+                    (8, 9),
+                    (8, 10),
+                ] {
+                    let mut packets = clean_connection(client, u32::MAX);
+                    packets.truncate(3);
+                    packets[0].data_length = bytes;
+                    packets[1].sequence_number_ack = client.wrapping_add(acknowledged);
+                    packets[2].sequence_number = client.wrapping_add(1 + u32::from(bytes));
+                    let expected = (1..=1 + u32::from(bytes)).contains(&acknowledged);
+                    for mut arrivals in direction_interleavings(&packets) {
+                        arrivals.push(segment(300, ServerToClient, RST_FLAG, 0, 0, 0));
+                        let flows = run(family, &arrivals).await;
+                        assert_eq!(flows.len(), 1);
+                        let basic = &flows[0].basic_flow;
+                        assert_eq!(
+                            (
+                                basic.tcp_handshake_completed,
+                                basic.tcp_reset_before_handshake,
+                                basic.tcp_reset_after_handshake,
+                            ),
+                            (expected, !expected, expected),
+                            "{arrivals:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retransmissions_preserve_syn_data_and_allow_a_corrected_syn_ack() {
+        let mut packets = clean_connection(u32::MAX - 8, 300);
+        packets.truncate(3);
+        packets[0].data_length = 8;
+        packets[1].sequence_number_ack = 0;
+        packets[2].sequence_number = 0;
+        let retry = Segment {
+            timestamp_us: 50,
+            data_length: 0,
+            ..packets[0]
+        };
+        let stale = Segment {
+            timestamp_us: 75,
+            sequence_number_ack: u32::MAX - 8,
+            ..packets[1]
+        };
+        let future = Segment {
+            sequence_number_ack: 1,
+            ..stale
+        };
+        for family in FAMILIES {
+            for extra in [retry, stale, future] {
+                let mut trace = packets.clone();
+                trace.insert(1, extra);
+                for order in direction_interleavings(&trace) {
+                    let flows = run(family, &order).await;
+                    assert_eq!(flows.len(), 1);
+                    assert!(flows[0].basic_flow.tcp_handshake_completed, "{order:?}");
+                }
+            }
+            for order in direction_interleavings(&[packets[0], stale, future, packets[2]]) {
+                let flows = run(family, &order).await;
+                assert_eq!(flows.len(), 1);
+                assert!(!flows[0].basic_flow.tcp_handshake_completed, "{order:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_ack_cannot_complete_a_handshake_or_graceful_close() {
+        for family in FAMILIES {
+            for (count, established) in [(3, false), (9, true)] {
+                let mut segments = clean_connection(100, 200);
+                segments.truncate(count);
+                segments[count - 1].flags |= RST_FLAG;
+                let flows = run(family, &segments).await;
+                assert_eq!(flows.len(), 1);
+                let flow = &flows[0];
+                let basic = &flow.basic_flow;
+                assert_eq!(
+                    (
+                        flow.packet_len_stats.flow_count(),
+                        basic.flow_expire_cause,
+                        basic.tcp_close_style,
+                        basic.tcp_handshake_completed,
+                        basic.tcp_reset_before_handshake,
+                        basic.tcp_reset_after_handshake,
+                    ),
+                    (
+                        count as i64,
+                        FlowExpireCause::TcpReset,
+                        TcpCloseStyle::Reset,
+                        established,
+                        !established,
+                        established,
+                    )
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn repeated_keys_match_scalar_updates_across_exports_and_key_reuse() {
-        use crate::{flow_table::BatchCanonicalizer, packet_features::RST_FLAG, Flow};
+        use crate::{flow_table::BatchCanonicalizer, Flow};
         use std::num::NonZeroU64;
 
         async fn rows<T: Flow>(packets: &[PacketFeatures], batch: Option<usize>) -> Vec<String> {
@@ -236,7 +335,6 @@ mod tests {
             segments.extend([
                 segment(1_000, ClientToServer, ACK_FLAG, 1, 2, 1),
                 segment(2_000, ServerToClient, ACK_FLAG, 2, 2, 0),
-                // Expire before the next sweep. The replacement starts in reverse.
                 segment(3_100_000, ServerToClient, ACK_FLAG, 5, 6, 1),
                 segment(4_100_000, ClientToServer, ACK_FLAG, 6, 6, 1),
                 segment(5_000_000, ServerToClient, ACK_FLAG, 6, 7, 0),
@@ -312,10 +410,7 @@ mod tests {
         output
     }
 
-    // Covers, among others: in-order delivery; the ingress ring delivering
-    // the SYN-ACK before the egress ring delivers its SYN; the server's ACK and
-    // FIN arriving before the client FIN they answer. Exercise zero as
-    // both handshake ACKs, both final ACKs and the sequence number of a FIN.
+    // Wrap handshake ACKs, FIN and final ACK to zero.
     #[tokio::test]
     async fn all_direction_preserving_interleavings_close_cleanly() {
         for family in FAMILIES {
@@ -392,9 +487,6 @@ mod tests {
 
     #[tokio::test]
     async fn one_direction_lagging_by_seconds_stays_one_flow() {
-        // The egress ring is drained 1.5 s ahead of the ingress ring: the
-        // client's data at t=2 s reaches the shard before the server's reply
-        // stamped t=0.5 s.
         for family in FAMILIES {
             let arrivals = [
                 segment(0, ClientToServer, ACK_FLAG | PSH_FLAG, 1, 1, 100),
@@ -443,8 +535,6 @@ mod tests {
 
     #[tokio::test]
     async fn straggler_fin_after_teardown_is_preserved_in_a_separate_flow() {
-        // The server retransmits its FIN because it has not seen the final ACK
-        // yet, after the four-way close already exported the flow.
         for family in FAMILIES {
             let mut arrivals = clean_connection(1000, 5000);
             arrivals.push(segment(
@@ -478,8 +568,6 @@ mod tests {
 
     #[tokio::test]
     async fn fin_ack_answer_to_a_fin_is_not_a_simultaneous_close() {
-        // The server acknowledges the client FIN in its own FIN|ACK, the usual
-        // three-segment close. Its FIN is sent after it saw the client's.
         for family in FAMILIES {
             let mut arrivals = clean_connection(1000, 5000);
             arrivals.remove(6);

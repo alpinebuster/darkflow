@@ -1,10 +1,5 @@
 #!/bin/sh
-# Installs the DarkFlow release bundle that contains this script.
-#
-# It verifies the bundle checksums, copies files into PREFIX (optionally
-# below DESTDIR for package staging), renders the systemd unit for PREFIX,
-# and records checksums of what it installed. It never builds anything and
-# never writes /etc: administrator configuration survives every reinstall.
+# Keep administrator configuration in /etc untouched.
 set -eu
 
 usage() {
@@ -44,9 +39,7 @@ bundle=$(cd -- "$(dirname -- "$0")" && pwd)
 (cd "$bundle" && sha256sum --quiet --strict -c SHA256SUMS) ||
     die "bundle checksum verification failed; refusing to install"
 
-# The binary uses the instructions of the CPU named in MANIFEST and dies with
-# SIGILL on an older one, so refuse to install it live on such a host. Staging
-# below --destdir happens on a build host, which is not the target.
+# DESTDIR can stage for a different CPU.
 target_cpu=$(sed -n 's/^target_cpu=//p' "$bundle/MANIFEST")
 if [ -z "$destdir" ]; then
     case $target_cpu in
@@ -66,8 +59,7 @@ fi
 root=$destdir$prefix
 installed=
 
-# Each file is written beside its destination and renamed into place, so a
-# running service never observes a partially written binary or object.
+# Rename beside the destination so running services see whole files.
 install_file() {
     mode=$1 source=$2 relative=$3
     target=$root/$relative
@@ -78,22 +70,20 @@ install_file() {
     mv -f -- "$tmp" "$target"
 }
 
-# Installs a file and records it in INSTALLED.sha256.
 place() {
     install_file "$@"
     installed="$installed $3"
 }
 
-place 0755 "$bundle/bin/darkflow" bin/darkflow
-place 0644 "$bundle/lib/darkflow/darkflow-ebpf-ipv4" lib/darkflow/darkflow-ebpf-ipv4
-place 0644 "$bundle/lib/darkflow/darkflow-ebpf-ipv6" lib/darkflow/darkflow-ebpf-ipv6
-place 0644 "$bundle/share/darkflow/config.toml.example" share/darkflow/config.toml.example
-place 0644 "$bundle/share/darkflow/environment.example" share/darkflow/environment.example
-place 0644 "$bundle/MANIFEST" share/darkflow/MANIFEST
-# Documentation is not recorded: distributions compress it, and minimal images
-# drop share/doc entirely, which would make the installed check fail.
-install_file 0644 "$bundle/share/doc/darkflow/LICENSE" share/doc/darkflow/LICENSE
-install_file 0644 "$bundle/share/doc/darkflow/README.md" share/doc/darkflow/README.md
+place 0755 "$bundle/bin/rustiflow" bin/rustiflow
+place 0644 "$bundle/lib/rustiflow/rustiflow-ebpf-ipv4" lib/rustiflow/rustiflow-ebpf-ipv4
+place 0644 "$bundle/lib/rustiflow/rustiflow-ebpf-ipv6" lib/rustiflow/rustiflow-ebpf-ipv6
+place 0644 "$bundle/share/rustiflow/config.toml.example" share/rustiflow/config.toml.example
+place 0644 "$bundle/share/rustiflow/environment.example" share/rustiflow/environment.example
+place 0644 "$bundle/MANIFEST" share/rustiflow/MANIFEST
+# Distributions can compress or omit share/doc after installation.
+install_file 0644 "$bundle/share/doc/rustiflow/LICENSE" share/doc/rustiflow/LICENSE
+install_file 0644 "$bundle/share/doc/rustiflow/README.md" share/doc/rustiflow/README.md
 
 unit=$(mktemp)
 trap 'rm -f -- "$unit"' EXIT
@@ -101,7 +91,6 @@ sed -e "s|@BINDIR@|$prefix/bin|g" -e "s|@LIBDIR@|$prefix/lib|g" \
     "$bundle/share/darkflow/darkflow@.service.in" >"$unit"
 place 0644 "$unit" lib/systemd/system/darkflow@.service
 
-# Verify later with: cd PREFIX && sha256sum -c share/darkflow/INSTALLED.sha256
 # shellcheck disable=SC2086 # $installed is a space-separated list of relative paths.
 (cd "$root" && sha256sum $installed) >"$root/share/darkflow/INSTALLED.sha256.tmp.$$"
 chmod 0644 "$root/share/darkflow/INSTALLED.sha256.tmp.$$"
@@ -110,9 +99,14 @@ mv -f -- "$root/share/darkflow/INSTALLED.sha256.tmp.$$" "$root/share/darkflow/IN
 version=$(sed -n 's/^version=//p' "$bundle/MANIFEST")
 echo "Installed DarkFlow $version into $root"
 if [ -z "$destdir" ]; then
+    echo "Run \"$prefix/bin/rustiflow\" --help or read $prefix/share/doc/rustiflow/README.md"
+    case $prefix in
+        /usr|/usr/local) ;;
+        *) exit 0 ;;
+    esac
     cat <<EOF
-To run realtime capture as a service on an interface such as eth0:
-  sudo install -D -m 0644 $prefix/share/darkflow/config.toml.example /etc/darkflow/eth0.toml
+For systemd, replace eth0 with your capture interface and review the settings before starting.
+  sudo install -D -m 0644 $prefix/share/rustiflow/config.toml.example /etc/rustiflow/eth0.toml
   sudo systemctl daemon-reload
   sudo systemctl enable --now darkflow@eth0.service
 EOF

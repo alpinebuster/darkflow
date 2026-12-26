@@ -1,5 +1,4 @@
-// Optional enhanced multi-packet send on mlx5. Each data segment describes
-// a separate Ethernet frame, with its own address and length.
+// Each eMPW data segment describes a separate frame.
 #pragma once
 #include <errno.h>
 #include <infiniband/mlx5dv.h>
@@ -20,7 +19,6 @@ struct empw_queue {
     struct ibv_qp_ex *qp;
     struct mlx5dv_qp_ex *mlx;
     _Alignas(64) struct empw_request requests[REQUESTS];
-    uint64_t completed;
 };
 
 static void empw_prepare(struct empw_queue *queue, uint32_t qp_num) {

@@ -47,8 +47,7 @@ impl TcpCloseStyle {
     }
 }
 
-// Zero is a valid TCP sequence number. Keep the eight presence bits
-// together so every stored serial has the full 32-bit packet range.
+// Zero is a valid TCP serial.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum Observation {
@@ -67,16 +66,81 @@ use Observation::{
     HighestBackward, HighestForward,
 };
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum SynPair {
+    #[default]
+    Unseen,
+    Syn,
+    SynAck,
+    Matched,
+}
+
 #[derive(Clone, Default)]
 struct TcpSerials {
     value: [u32; Observation::FinBackward as usize + 1],
     present: u8,
+    syn_pair: SynPair,
+    // A SYN allows any ACK in its interval. Before it arrives, retain only
+    // observed SYN-ACK endpoints, never the gap between conflicting replies.
+    syn_span: u16,
+    syn_first: u32,
 }
 
-// Fail at compile time if another observation outgrows the mask.
 const _: () = assert!((Observation::FinBackward as u32) < u8::BITS);
 
 impl TcpSerials {
+    fn observe_syn(&mut self, packet: &PacketFeatures) {
+        let first = packet.sequence_number.wrapping_add(1);
+        let bytes = packet
+            .data_length
+            .saturating_add(packet.uncaptured_syn_bytes);
+        let covers = |ack: u32| ack.wrapping_sub(first) <= u32::from(bytes);
+        match self.syn_pair {
+            SynPair::Matched => {}
+            SynPair::Syn if self.syn_first == first => {
+                self.syn_span = self.syn_span.max(bytes);
+            }
+            SynPair::SynAck
+                if covers(self.syn_first)
+                    || covers(self.syn_first.wrapping_add(u32::from(self.syn_span))) =>
+            {
+                self.syn_pair = SynPair::Matched;
+            }
+            SynPair::Unseen | SynPair::Syn | SynPair::SynAck => {
+                self.syn_pair = SynPair::Syn;
+                self.syn_first = first;
+                self.syn_span = bytes;
+            }
+        }
+    }
+
+    fn observe_syn_ack(&mut self, packet: &PacketFeatures) {
+        let ack = packet.sequence_number_ack;
+        let expected = packet.sequence_number.wrapping_add(1);
+        match self.syn_pair {
+            SynPair::Matched => return,
+            SynPair::Syn if ack.wrapping_sub(self.syn_first) > u32::from(self.syn_span) => return,
+            SynPair::Syn => self.syn_pair = SynPair::Matched,
+            SynPair::SynAck if self.get(ExpectedHandshake) == Some(expected) => {
+                if ack == self.syn_first {
+                    return;
+                }
+                let delta = ack.wrapping_sub(self.syn_first) as i32;
+                // If one SYN could not cover both ACKs, retain the latest.
+                self.syn_span = u16::try_from(delta.unsigned_abs()).unwrap_or(0);
+                if delta < 0 || self.syn_span == 0 {
+                    self.syn_first = ack;
+                }
+            }
+            SynPair::Unseen | SynPair::SynAck => {
+                self.syn_pair = SynPair::SynAck;
+                self.syn_first = ack;
+                self.syn_span = 0;
+            }
+        }
+        self.set(ExpectedHandshake, expected);
+    }
+
     fn get(&self, which: Observation) -> Option<u32> {
         (self.present & (1 << which as u8) != 0).then_some(self.value[which as usize])
     }
@@ -93,55 +157,35 @@ impl TcpSerials {
     }
 }
 
-/// A basic flow that stores the basic features of a flow.
-/// A table hit usually needs the timestamps, expiry state and ACK tracking.
-/// Keep identifiers and teardown-only state after the common path.
 #[repr(C)]
 #[derive(Clone)]
 pub struct BasicFlow {
-    /// The first timestamp of the flow.
     pub first_timestamp_us: i64,
-    /// The last timestamp of the flow.
     pub last_timestamp_us: i64,
-    /// The protocol of the flow.
     pub protocol: u8,
-    /// The reason this flow expired.
     pub flow_expire_cause: FlowExpireCause,
     pub(crate) state_fwd: FlowState,
     pub(crate) state_bwd: FlowState,
-    saw_syn_fwd: bool,
     pub tcp_handshake_completed: bool,
     pub tcp_reset_before_handshake: bool,
     pub tcp_reset_after_handshake: bool,
     pub tcp_close_style: TcpCloseStyle,
-    saw_fin_fwd: bool,
-    saw_fin_bwd: bool,
     acks: TcpSerials,
 
-    // The table already stores the canonical endpoints. The copy in
-    // original orientation is needed only for export and expansion.
-    // Dense flows already keep the whole BasicFlow out of line.
     #[cfg(all(feature = "deferred-biflow", not(feature = "dense-biflow")))]
     identity: Box<FlowIdentity>,
     #[cfg(any(not(feature = "deferred-biflow"), feature = "dense-biflow"))]
     identity: FlowIdentity,
 }
 
-/// Original endpoints and optional caller label. Preserve field access on
-/// BasicFlow whether these are inline or stored separately from TCP state.
+/// Original endpoint orientation for export.
 #[repr(C)]
 #[derive(Clone)]
 pub struct FlowIdentity {
-    /// Table entries already store the endpoints. Only caller-supplied
-    /// labels need a separate string.
     flow_id: Option<Box<str>>,
-    /// The destination IP address of the flow.
     pub ip_destination: IpAddr,
-    /// The source IP address of the flow.
     pub ip_source: IpAddr,
-    /// The destination port of the flow.
     pub port_destination: u16,
-    /// The source port of the flow.
     pub port_source: u16,
 }
 
@@ -187,16 +231,15 @@ impl BasicFlow {
         }
 
         if forward && packet.has_flag(SYN_FLAG) && !packet.has_flag(ACK_FLAG) {
-            self.saw_syn_fwd = true;
+            self.acks.observe_syn(packet);
         }
         if !forward && packet.has_flag(SYN_FLAG) && packet.has_flag(ACK_FLAG) {
-            self.acks
-                .set(ExpectedHandshake, packet.sequence_number.wrapping_add(1));
+            self.acks.observe_syn_ack(packet);
         }
         if forward && packet.has_flag(ACK_FLAG) && !packet.has_flag(SYN_FLAG) {
             self.acks.set(HandshakeAck, packet.sequence_number_ack);
         }
-        self.tcp_handshake_completed = self.saw_syn_fwd
+        self.tcp_handshake_completed = self.acks.syn_pair == SynPair::Matched
             && acknowledges(
                 self.acks.get(HandshakeAck),
                 self.acks.get(ExpectedHandshake),
@@ -204,11 +247,13 @@ impl BasicFlow {
     }
 
     fn update_tcp_close_style(&mut self, cause: FlowExpireCause) {
+        let saw_fin_fwd = self.acks.get(ExpectedBackward).is_some();
+        let saw_fin_bwd = self.acks.get(ExpectedForward).is_some();
         self.tcp_close_style = if !self.is_tcp() {
             TcpCloseStyle::NotApplicable
         } else if cause == FlowExpireCause::TcpReset {
             TcpCloseStyle::Reset
-        } else if self.saw_fin_fwd && self.saw_fin_bwd {
+        } else if saw_fin_fwd && saw_fin_bwd {
             if self.state_fwd == FlowState::FinAcked && self.state_bwd == FlowState::FinAcked {
                 if self.acks.get(FinForward).is_some()
                     && self.acks.get(FinBackward).is_some()
@@ -222,25 +267,14 @@ impl BasicFlow {
             } else {
                 TcpCloseStyle::BidirectionalFin
             }
-        } else if self.saw_fin_fwd || self.saw_fin_bwd {
+        } else if saw_fin_fwd || saw_fin_bwd {
             TcpCloseStyle::HalfClose
         } else {
             TcpCloseStyle::None
         };
     }
 
-    /// Checks if the flow is finished.
-    ///
-    /// A flow is considered finished when both FIN flags are set and the last ACK is received,
-    /// and the sequence numbers have been acknowledged by both parties.
-    ///
-    /// ### Arguments
-    ///
-    /// * `packet` - The packet to be checked.
-    ///
-    /// ### Returns
-    ///
-    /// A boolean indicating if the flow is finished.
+    /// Both FINs, including payload, must be acknowledged.
     pub fn is_tcp_finished(&mut self, packet: &PacketFeatures, forward: bool) -> bool {
         if !self.is_tcp() {
             return false;
@@ -262,13 +296,11 @@ impl BasicFlow {
                 .wrapping_add(u32::from(packet.data_length))
                 .wrapping_add(1);
             if forward {
-                self.saw_fin_fwd = true;
                 self.acks.keep_first(ExpectedBackward, expected);
                 if packet.has_flag(ACK_FLAG) {
                     self.acks.keep_first(FinForward, packet.sequence_number_ack);
                 }
             } else {
-                self.saw_fin_bwd = true;
                 self.acks.keep_first(ExpectedForward, expected);
                 if packet.has_flag(ACK_FLAG) {
                     self.acks
@@ -276,8 +308,8 @@ impl BasicFlow {
                 }
             }
         }
-        // Re-evaluate both directions: the ACK may have arrived before its FIN.
-        if self.saw_fin_fwd {
+        // ACKs may precede FINs.
+        if self.acks.get(ExpectedBackward).is_some() {
             self.state_fwd = if acknowledges(
                 self.acks.get(HighestBackward),
                 self.acks.get(ExpectedBackward),
@@ -287,7 +319,7 @@ impl BasicFlow {
                 FlowState::FinSent
             };
         }
-        if self.saw_fin_bwd {
+        if self.acks.get(ExpectedForward).is_some() {
             self.state_bwd = if acknowledges(
                 self.acks.get(HighestForward),
                 self.acks.get(ExpectedForward),
@@ -300,24 +332,10 @@ impl BasicFlow {
         self.state_fwd == FlowState::FinAcked && self.state_bwd == FlowState::FinAcked
     }
 
-    /// Calculates the flow duration in microseconds.
-    ///
-    /// Returns the difference between the last and first packet timestamps in microseconds.
-    ///
-    /// ### Returns
-    ///
-    /// The duration of the flow in microseconds.
     pub fn get_flow_duration_usec(&self) -> i64 {
         self.last_timestamp_us - self.first_timestamp_us
     }
 
-    /// Calculates the flow duration in milliseconds.
-    ///
-    /// Returns the difference between the last and first packet timestamps in milliseconds.
-    ///
-    /// ### Returns
-    ///
-    /// The duration of the flow in milliseconds.
     pub fn get_flow_duration_msec(&self) -> i64 {
         (self.last_timestamp_us - self.first_timestamp_us) / 1_000
     }
@@ -350,7 +368,7 @@ impl BasicFlow {
     }
 }
 
-// TCP serial comparisons are defined within half the 32-bit sequence space.
+// Serial order is unambiguous only within half the sequence space.
 fn acknowledges(ack: Option<u32>, expected: Option<u32>) -> bool {
     ack.zip(expected)
         .is_some_and(|(ack, expected)| (ack.wrapping_sub(expected) as i32) >= 0)
@@ -383,13 +401,10 @@ impl Flow for BasicFlow {
             flow_expire_cause: FlowExpireCause::None,
             state_fwd: FlowState::Established,
             state_bwd: FlowState::Established,
-            saw_syn_fwd: false,
             tcp_handshake_completed: false,
             tcp_reset_before_handshake: false,
             tcp_reset_after_handshake: false,
             tcp_close_style: TcpCloseStyle::None,
-            saw_fin_fwd: false,
-            saw_fin_bwd: false,
             acks: TcpSerials::default(),
         }
     }
@@ -397,22 +412,17 @@ impl Flow for BasicFlow {
     fn update_flow(&mut self, packet: &PacketFeatures, fwd: bool) -> bool {
         self.first_timestamp_us = self.first_timestamp_us.min(packet.timestamp_us);
         self.last_timestamp_us = self.last_timestamp_us.max(packet.timestamp_us);
-        self.observe_tcp_handshake(packet, fwd);
 
-        if self.is_tcp_finished(packet, fwd) {
-            self.flow_expire_cause = FlowExpireCause::TcpTermination;
-            self.update_tcp_close_style(self.flow_expire_cause);
+        if self.is_tcp() && packet.has_flag(RST_FLAG) {
+            self.tcp_reset_before_handshake = !self.tcp_handshake_completed;
+            self.tcp_reset_after_handshake = self.tcp_handshake_completed;
+            self.close_flow(packet.timestamp_us, FlowExpireCause::TcpReset);
             return true;
         }
 
-        if self.is_tcp() && packet.has_flag(RST_FLAG) {
-            if self.tcp_handshake_completed {
-                self.tcp_reset_after_handshake = true;
-            } else {
-                self.tcp_reset_before_handshake = true;
-            }
-            self.flow_expire_cause = FlowExpireCause::TcpReset;
-            self.update_tcp_close_style(self.flow_expire_cause);
+        self.observe_tcp_handshake(packet, fwd);
+        if self.is_tcp_finished(packet, fwd) {
+            self.close_flow(packet.timestamp_us, FlowExpireCause::TcpTermination);
             return true;
         }
 
@@ -476,7 +486,6 @@ impl Flow for BasicFlow {
     }
 }
 
-// Both the compact timestamps and the general layout share these exact rules.
 pub(in crate::flows) struct Expiry {
     pub(in crate::flows) first_timestamp_us: i64,
     pub(in crate::flows) last_timestamp_us: i64,
@@ -525,8 +534,7 @@ impl Expiry {
         active_timeout: u64,
         idle_timeout: u64,
     ) -> Option<i64> {
-        // `is_expired` uses whole seconds and a strict comparison. A delay
-        // larger than i64::MAX is unreachable even with saturating elapsed time.
+        // Strict whole-second expiry adds one. Overflow means unreachable.
         fn deadline(timestamp_us: i64, timeout: u64) -> Option<i64> {
             let delay_us = i64::try_from(timeout)
                 .ok()?
@@ -547,15 +555,11 @@ impl Expiry {
 
 #[cfg(feature = "dense-biflow")]
 impl BasicFlow {
-    /// An ordinary payload ACK can only advance the ACK highs if there is
-    /// no FIN awaiting an ACK. With an incomplete handshake, a SYN and an
-    /// expected serial together can promote it, requiring the ordinary path.
+    /// Cache ACKs only when they cannot complete a handshake or teardown.
     pub(in crate::flows) fn cache_acks(&self, highest: &mut [u32; 2]) -> u8 {
-        if self.saw_fin_fwd
-            || self.saw_fin_bwd
-            || (!self.tcp_handshake_completed
-                && self.saw_syn_fwd
-                && self.acks.get(ExpectedHandshake).is_some())
+        if self.acks.get(ExpectedBackward).is_some()
+            || self.acks.get(ExpectedForward).is_some()
+            || (!self.tcp_handshake_completed && self.acks.syn_pair == SynPair::Matched)
         {
             return 0;
         }
@@ -569,8 +573,7 @@ impl BasicFlow {
         eligible
     }
 
-    /// Reject a regressing ACK here. It can still affect the separate
-    /// last-handshake-ACK observation, which is not the highest ACK.
+    /// Regressing ACKs can change the last handshake ACK.
     pub(in crate::flows) fn advance_cached(ack: u32, previous: u32) -> bool {
         acknowledges(Some(ack), Some(previous))
     }

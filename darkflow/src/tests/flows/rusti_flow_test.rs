@@ -203,8 +203,6 @@ mod tests {
             let mut table = FlowTable::<F>::new(60, 60, None, sender, 1);
             let client = Ipv4Addr::LOCALHOST.into();
             let server = Ipv4Addr::UNSPECIFIED.into();
-            // The reset is the fourth packet in a 400-byte forward bulk.
-            // Reuse the tuple immediately for a graceful close.
             for (us, forward, flags, seq, ack) in [
                 (0, true, ACK_FLAG, 1, 1),
                 (1_000, true, ACK_FLAG, 1, 1),
@@ -417,6 +415,7 @@ mod tests {
         let mut syn_ack = packet(destination_ip, 443, source_ip, 44444, 1_000_200);
         syn_ack.flags = SYN_FLAG | ACK_FLAG;
         syn_ack.sequence_number = 700;
+        syn_ack.sequence_number_ack = 1;
         assert!(!flow.update_flow(&syn_ack, false));
 
         let mut ack = packet(source_ip, 44444, destination_ip, 443, 1_000_300);

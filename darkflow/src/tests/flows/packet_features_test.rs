@@ -171,6 +171,27 @@ mod tests {
     }
 
     #[test]
+    fn short_syn_uses_only_declared_tcp_data_for_the_ack_bound() {
+        let mut payload = [0; 8 + 32 + 8];
+        payload[0] = ip_protocol::TCP;
+        payload[20] = 0x80;
+        payload[21] = crate::packet_features::SYN_FLAG;
+        let v4 = build_ipv4_packet(ip_protocol::TCP, 0, &payload[8..]);
+        let v6 = build_ipv6_packet(ip_protocol::HOPOPT, &payload);
+        for captured in [0, 3] {
+            for packet in [
+                PacketFeatures::from_ipv4_packet(&v4[..52 + captured], 0, false).unwrap(),
+                PacketFeatures::from_ipv6_packet(&v6[..80 + captured], 0, false).unwrap(),
+            ] {
+                assert_eq!(
+                    (packet.data_length, packet.uncaptured_syn_bytes),
+                    (captured as u16, 8 - captured as u16)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ipv6_fragment_extension_is_skipped_before_udp_parse() {
         let mut payload = vec![0_u8; 8 + 8];
         payload[0] = ip_protocol::UDP;
@@ -187,26 +208,35 @@ mod tests {
     }
 
     #[test]
-    fn packet_fragment_flags_survive_offline_decoding() {
-        let udp = [0, 53, 0, 53, 0, 8, 0, 0];
-        for flags in 0..=3_u8 {
-            let mut bytes = build_ipv4_packet(ip_protocol::UDP, 0, &udp);
-            bytes[6] = flags << 5;
-            let packet = PacketFeatures::from_ipv4_packet(&bytes, 0, false).unwrap();
-            assert_eq!((packet.ttl, packet.ip_flags), (64, flags));
+    fn ipv6_length_uses_the_declared_payload_even_when_the_capture_is_short_or_padded() {
+        let mut payload = vec![0_u8; 8 + 8 + 100];
+        payload[0] = ip_protocol::UDP;
+        payload[12..14].copy_from_slice(&108_u16.to_be_bytes());
+        let mut bytes = build_ipv6_packet(ip_protocol::HOPOPT, &payload);
+        bytes.extend([0xaa; 4]);
+        for capture_payload in [false, true] {
+            for (captured, data_length) in [(56, 0), (156, 100), (160, 100)] {
+                let packet =
+                    PacketFeatures::from_ipv6_packet(&bytes[..captured], 42, capture_payload)
+                        .unwrap();
+                assert_eq!(
+                    (packet.length, packet.header_length, packet.data_length),
+                    (156, 8, data_length)
+                );
+            }
         }
-        let bytes = build_ipv6_packet(ip_protocol::UDP, &udp);
-        let packet = PacketFeatures::from_ipv6_packet(&bytes, 0, false).unwrap();
-        assert_eq!((packet.ttl, packet.ip_flags), (64, 2));
-        for more in [0, 1] {
-            let mut payload = vec![0; 8];
-            payload[0] = ip_protocol::UDP;
-            payload[3] = more;
-            payload.extend_from_slice(&udp);
-            let bytes = build_ipv6_packet(ip_protocol::IPV6_FRAG, &payload);
-            let packet = PacketFeatures::from_ipv6_packet(&bytes, 0, false).unwrap();
-            assert_eq!((packet.ttl, packet.ip_flags), (64, more));
-        }
+    }
+
+    #[test]
+    fn maximum_ipv6_payload_does_not_wrap_the_ip_length() {
+        let mut payload = vec![0_u8; usize::from(u16::MAX)];
+        payload[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        let bytes = build_ipv6_packet(ip_protocol::UDP, &payload);
+        let packet = PacketFeatures::from_ipv6_packet(&bytes, 42, false).unwrap();
+        assert_eq!(
+            (packet.length, packet.data_length),
+            (u16::MAX, u16::MAX - 8)
+        );
     }
 
     #[test]
@@ -343,7 +373,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn icmp_echo_packets_and_ebpf_events_produce_matching_features() {
-        // Echo request: type, code, checksum, identifier, sequence, 4 data bytes.
         let icmp = |icmp_type: u8| [icmp_type, 0, 0, 0, 0x12, 0x34, 0, 1, b'p', b'i', b'n', b'g'];
         let realtime_offset_us = 1_000_000;
         let timestamp_ns = 500_000_000;
@@ -444,6 +473,12 @@ mod tests {
         let realtime_packet = PacketFeatures::from_ebpf_event_ipv6(&event, realtime_offset_us);
 
         assert_packet_features_match(&parsed_packet, &realtime_packet, 2_345_678);
+        let mut frame = vec![0_u8; 12];
+        frame.extend(0x86dd_u16.to_be_bytes());
+        frame.extend(&bytes);
+        frame.extend([0xaa; 4]);
+        let padded = crate::pcap::decode_frame(&frame, 2_345_678, false).unwrap();
+        assert_packet_features_match(&padded, &realtime_packet, 2_345_678);
         use crate::flows::{
             features::{bulk_stats::BulkStats, util::FlowFeature},
             util::FlowExpireCause,

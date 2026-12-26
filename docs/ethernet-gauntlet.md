@@ -1,5 +1,6 @@
 # Realtime benchmark procedure
 
+<<<<<<< HEAD
 Use Tier 2 whenever two dedicated Linux machines are available. Keep development measurements and reference results separate.
 
 | Tier | Setup | What it measures |
@@ -7,14 +8,52 @@ Use Tier 2 whenever two dedicated Linux machines are available. Keep development
 | 1 · Local virtual | [Replay and veth](profiling/README.md) | Development, profiling and regression checks within the local CPU budget |
 | 1 · Local physical | [Home NICs and iperf3](benchmark-history.md) | End-to-end smoke tests up to 1 Gb/s |
 | 2 · Reference | Independent pktgen sender and DarkFlow receiver connected NIC to NIC | Delivered wire load, capture losses and finalized packet counts |
+=======
+Use [Tier 1](profiling/README.md) for local profiling and [home NIC checks](benchmark-history.md).
+Reserve Tier 2 for dedicated physical hosts.
+>>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ## Tier 2 setup
 
-Use an idle, isolated test cable and keep SSH on management interfaces. Identify the two test ports, confirm the negotiated speed and duplex on each with `ethtool`, and record driver, firmware, MTU, queue counts, RSS, offloads and CPU topology. The runner supports targets through 800 Gb/s and checks both link speeds. The SLICES pair used for the December 2026 trials negotiated 200 Gb/s.
+Keep management on separate interfaces. Verify peer MACs, negotiated speed
+and duplex at **both** ends with `ip` and `ethtool`. Record firmware, driver,
+MTU, PCIe width, pause settings, queues, RSS, offloads and CPU topology.
+Use isolated links. Direct steering diverts traffic from Linux and pktgen
+start/stop affects the whole network namespace. Reserve it exclusively.
 
-Both hosts need Python 3, ethtool and noninteractive sudo. The runner expects mlx5-style physical counters, RX frame-size buckets and byte counts including FCS. Reserve pktgen exclusively on TX because its start and stop controls affect the network namespace. The receiver needs a release executable and matching eBPF objects. Use an existing benchmark directory at the same path on both hosts. Workstation commands below assume Bash and the repository root.
+Protect **both** hosts even with capture off. Linux can forward test frames
+through its default gateway during calibration, steering misses and shutdown.
+Before each window the controller rejects bridge/bond members, possible
+default interfaces and unguarded forwarding. Inspect without sending traffic
+with `python3 -B calibrate.py --check-isolation "$dev"` in each workdir.
+The local gauntlet applies the same checks to both ports.
+This read-only check cannot establish physical isolation or audit local
+delivery, NAT, BPF or out-of-band forwarding.
 
-Set `SENDER` and `RECEIVER` to SSH destinations, `TX` and `RX` to test interfaces, and `WORKDIR` to the remote directory (absolute or relative to the login directory). Set `SENDER_LINK_LOCAL` to TX's link-local IPv6 address without a zone suffix. Omit `--prime` if IPv6 is unavailable.
+Use a dedicated non-routing pair. On forwarding hosts reserve a free rule
+priority after the standard local lookup and before any other lookup on
+each test interface. For example, after checking `ip -4 rule` and `ip -6 rule`
+and setting `dev` and `priority` on each host, run
+
+```bash
+sudo ip -4 rule add priority "$priority" iif "$dev" to 198.18.0.0/15 blackhole
+sudo ip -6 rule add priority "$priority" iif "$dev" to 2001:db8::/32 blackhole
+```
+
+Also drop both synthetic prefixes at test-port ingress before local delivery.
+Keep the health-check addresses distinct. Verify drop counters with low-rate
+test frames and unchanged `IpForwDatagrams` and `Ip6OutForwDatagrams` via
+`nstat -az`. Stop on drift. After all traffic ends, remove only the rules
+you added using the same selectors with `del` in place of `add`.
+
+From the repository root in Bash, set SSH aliases `SENDER`, `RECEIVER`,
+test ports `TX`, `RX`, and an existing remote `WORKDIR` on each host.
+Use Python 3.10+, noninteractive sudo, ethtool and mlx5-style physical counters
+including FCS and size buckets. Set `SENDER_LINK_LOCAL` to TX’s link-local
+IPv6 address without the zone, or omit `--prime` when unavailable.
+Skip modprobe if pktgen is already loaded or using verbs TX.
+Synchronize the benchmark worker and its three helper scripts on **both**
+hosts after each update. An older receiver may omit full export validation.
 
 ```bash
 cargo xtask ebpf-ipv4 --release
@@ -30,17 +69,30 @@ ssh "$SENDER" sudo -n modprobe pktgen
 bench=(python3 -B scripts/ethernet/benchmark.py
   --sender "$SENDER" --receiver "$RECEIVER" --tx "$TX" --rx "$RX"
   --workdir "$WORKDIR" --prime "$SENDER_LINK_LOCAL")
-root="target/tier2-$(date -u +%Y%m%dT%H%M%SZ)"
+root="report/benchmarks/tier2-$(date -u +%Y%m%dT%H%M%SZ)"
 "${bench[@]}" --rate 1 --repeat 1 --require-complete --out "$root/smoke"
 "${bench[@]}" --rate 100 --out "$root/reference"
 ```
 
-The smoke run and reference run use the same path. Choose a rate within both ports' limits. Use `--binary NAME` for another build already in the receiver directory. For isolated generator checks, add `--calibrate-only`. After the campaign, unload pktgen with `ssh "$SENDER" sudo -n modprobe -r pktgen` if you loaded it.
+Use a fresh result path. Remove pktgen with `sudo -n modprobe -r pktgen`
+on TX only if you loaded it and no other user has attached. Keep failed
+runs. Save the command, hashes of binaries and scripts, raw counters,
+affinities, frame sizes, IP versions, tuple count, export and durations.
+With explicit receiver placement, `summary.json` records `capture_pid`,
+`polling_tids` in `polling_cpus` order and `auxiliary_tids` at readiness.
+Sample during capture to identify threads created later. Placement and
+wire observer timestamps use the receiver's monotonic clock. The observer
+window includes setup and drain around the sender interval.
 
 ## Defaults and workload
 
-Each of three repetitions starts with a five-second capture-off calibration. A passing calibration triggers another five-second trial with the same sender settings and full-feature ingress capture to CSV. `--prime` sends one reverse ping before each window. Both windows have independent load checks. Use `--seconds` for longer runs and `--repeat` for additional pairs.
+`benchmark.py` runs three five-second pairs by default. A passing
+capture-off calibration starts a full-feature CSV ingress capture.
+Use `--calibrate-only` for generation, `--repeat` for pairs and `--seconds`
+for length. Alternate builds, repeat 30–60 s comparisons, qualify promising
+rates for at least five minutes and run longer endurance checks.
 
+<<<<<<< HEAD
 On an isolated path that loses reverse forwarding state during a long
 one-way trial, try `--seconds 300 --calibration-seconds 10 --refresh-prime-at 150`
 with `--prime`. This repeats one link-local ping from RX to TX about 150 seconds
@@ -257,16 +309,40 @@ additional local space for a temporary CSV of the selected columns.
 The JSON keys `csv_packets` and `csv_size_samples` retain their existing
 names for both formats. They refer to the packet total in the final export
 and to live file size samples for the selected format.
+=======
+* Rates use Gb/s and Mpps. A `--size` of 64–9018 includes FCS. Add 20
+  byte-times for preamble and gap. Check MTU for jumbo traffic. The
+  [variable profiles](profiling/README.md#variable-frame-sizes) model size only.
+* Default Linux pktgen sends IPv4 UDP to randomized destination ports.
+  Select workers with `--cpus 0,1`. Label shared-tuple `--burst` runs
+  separately from single-packet pacing. `--pktgen-unshared` requires burst
+  1. `--pktgen-no-timestamp` skips the sender’s payload timestamp.
+  Qualification checks each worker’s interface, queue, flags and burst.
+  Worker windows must overlap. Rates span the earliest start to the last stop.
+* `--prime` sends a reverse ping before each window. For one-way IPv4 UDP
+  compare cold starts with `--warmup-udp`, four 64-byte frames on ports
+  10 and 9001 at 25 ms spacing before capture and counters. Keep both
+  conditions. The recorded warm-up count measures submissions.
+* For paths with aging forwarding state, test `--seconds 300
+  --calibration-seconds 10 --refresh-prime-at 150` with `--prime`.
+  For endurance runs use `--refresh-prime-every 150` instead of a single pulse.
+  Inspect `refresh.json` per link. The request must transmit during live
+  load. A diverted reply can leave ping waiting. Record reverse traffic
+  and any extra frames. Incidental transmissions can refresh state too.
+* Calibration and pktgen accept 1–300 s. Live verbs TX accepts 1–3600 s.
+  Calibration defaults to the live duration up to 300 s. Longer trials
+  enable wire intervals and default to at most 10 s of calibration,
+  reduced at high rates to stay below 2³² minimum frames. Always report
+  both durations. The controller checks the offered load in each.
+>>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ## Optional direct receiver
 
-Use [host verbs ingress](profiling/verbs.md) only on an isolated mlx5 test
-port. It diverts traffic away from Linux. Deploy the feature-enabled binary,
-then run the same controller with `--binary rf-multi --verbs-queues 16 --latency`
-if the receiver executable is named `rf-multi`. The sender still uses pktgen.
-Use `--reserve-per-queue N` to change initial table capacity without changing
-the number of hardware queues.
+Use [verbs ingress](profiling/verbs.md) only on isolated mlx5 ports.
+Deploy a matching `--features verbs-ingress` build and pass `--binary NAME
+--verbs-queues N`. Sender and receiver backends are independent.
 
+<<<<<<< HEAD
 For multi-packet reception add `--verbs-striding 1048576x64`. This sets the
 receiver's `DARKFLOW_VERBS_STRIDING` and checks the requested queue count,
 strides per queue and bytes per stride against the receiver log. A missing
@@ -326,36 +402,39 @@ involved. Reconciliation requires the final CSV packet total to equal parsed
 updates, which cannot exceed completed receives. Background traffic and
 unsupported protocols can make the physical, completed and parsed counts
 differ. A complete run also requires zero port misses and exact test totals.
+=======
+* Give `--rx-cpus` one allowed CPU per queue. `--separate-aux` uses the
+  remaining CPUs for helpers. Check SMT siblings, cache domains, and
+  `--runtime-workers`. `--poll-nice` changes only polling thread priorities.
+* Check registered memory before `--verbs-striding 1048576x64`.
+  `--reserve-per-queue` sizes initial flow tables. `--staged-lookup`
+  needs the corresponding build feature. Use `--reorder-ns` to test
+  timestamp ordering. Report late, forced and remaining events.
+>>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
 
 ### Cross-check packet semantics
 
-After deploying the optional receiver with both eBPF objects, use the
-workstation's standard release build as a pcap reference. This check needs
-the same isolated ports and a fresh output directory.
+With both eBPF objects deployed, compare six flows in a 20-frame trace
+across pcap, TC and verbs. The check covers IPv4/IPv6 TCP, UDP and ICMP,
+a handshake, repeated data and a reset. All 203 fields must match the
+fixture. Offline times are exact. Live timing must be consistent with
+the observed endpoints, packet order and inter-arrival statistics.
+This cannot verify absolute clock accuracy or uniquely recover every gap.
 
 ```bash
 python3 -B scripts/ethernet/verify_ingress.py \
   --sender "$SENDER" --receiver "$RECEIVER" --tx "$TX" --rx "$RX" \
-  --workdir "$WORKDIR" --binary rf-multi --out "$root/semantics"
+  --workdir "$WORKDIR" --binary "$BINARY" --out "$root/semantics"
 ```
-
-The check generates a 20-frame trace with IPv4 and IPv6 TCP, UDP and ICMP.
-Each TCP exchange includes a handshake, repeated data and a reset. Both
-directions of each IP conversation arrive on the same physical receiver.
-It compares the schema, all six flow keys and stable values in TC and verbs
-CSV exports against offline decoding. Absolute times, intervals and rates
-depend on actual transmission timing and are excluded from this comparison.
 
 ## Optional randomized fixed-frame sender
 
-If single-packet pktgen cannot sustain the target, run the supplied
-libibverbs helper on an isolated mlx5 port. It needs the same development
-headers as the direct receiver. Build on the sender in the benchmark
-directory after copying `scripts/ethernet/verbs_tx.c` and
-`scripts/ethernet/stream_packet.h` there.
+Copy `scripts/ethernet/{verbs_tx.c,stream_packet.h,empw.h}` to each TX
+workdir. Install libibverbs development headers. Build there.
 
 ```bash
 cc -O3 -march=native -Wall -Wextra -Werror -pthread verbs_tx.c -libverbs -o verbs_tx
+<<<<<<< HEAD
 ```
 
 On the workstation add `--verbs-flows 55535 --size 364 --cpus "$(seq -s, 0 15)"`
@@ -385,213 +464,175 @@ on each transmitting host.
 
 ```bash
 cc -O3 -march=native -Wall -Wextra -Werror -pthread -DDARKFLOW_EMPW \
+=======
+cc -O3 -march=native -Wall -Wextra -Werror -pthread -DRUSTIFLOW_EMPW \
+>>>>>>> 21aaf205ad5ec13808ddfa8239d1ec06a83506d3
   verbs_tx.c -libverbs -lmlx5 -o verbs_tx_empw
 ```
 
-Both binaries select and pace 32 frames at a time. The default posts one
-work request per frame. The enhanced sender posts two requests carrying
-16 independent addresses and lengths each. It checks the device capability
-before use and requires the provider's [raw work request interface](https://man7.org/linux/man-pages/man3/mlx5dv_wr_raw_wqe.3.html).
-No TCP segmentation or payload merging is involved. Check `frames_per_wqe`
-in `tx.json`. A sender mode mismatch fails load qualification. Compare both
-modes using the same frame mix, flow count, CPU IDs and duration before
-increasing the target rate.
+Add `--verbs-flows 10000 --size 1518`. Leave burst 1. Up to 32 workers
+select 1–1,000,000 tuples with seeded xorshift32. IPv4 starts at 198.18.0.1
+port 9 to 198.19.0.1. Ports 10000–65534 cycle before incrementing the
+source address. Default UDP uses a zero checksum. Budget sender buffers
+per process below 12 GiB and one third of available host and visible
+cgroup memory. Allow extra space for threads and provider resources.
+
+For untagged UDP, `--verbs-seed 1234` changes the per-worker sequences.
+`--verbs-hot-percent 80` directs about 80% to the first tuple and spreads
+the rest uniformly over the others. Rebuild both senders and copy the
+matching `calibrate.py`. Check the reported settings and tuple counts.
+
+### Multi-packet transmit
+
+Both modes pace chains of 32 independently selected frames. Ordinary verbs
+posts one WQE per frame. `--verbs-empw` posts two enhanced mlx5 requests
+with 16 frames each. Check `frames_per_wqe` and compare matched CPU sets.
 
 ### Two-way IP traffic on one ingress
 
-The default `--verbs-profile udp` sends one-way datagrams. Use
-`--verbs-profile tcp-pairs` for TCP or `--verbs-profile mixed-pairs` for
-even-numbered UDP and odd-numbered TCP tuples, starting at zero. With
-either paired profile, the generator chooses a tuple and an IP direction
-for every packet. Ethernet frames always target the receiver MAC. This
-tests whether opposite directions share one worker and one biflow.
-
-Each TCP direction repeats one checksummed data segment with the ACK flag
-set, sequence and ACK numbers of 1, and an 8192-byte advertised window.
-This is a synthetic overlap workload. It does not simulate connection
-setup, congestion control or application traffic. The manifest records
-the selected profile. The digest covers both directional counts per
-tuple after correcting for whichever packet arrived first. Each TCP row
-must have one ACK per packet and one retransmission for every segment
-after the first in each observed direction. UDP rows must have zero of
-both. Review `tcp_packets`, `retransmissions` and `invalid_rows`. Any
-invalid row disqualifies a complete capture.
+`--verbs-profile tcp-pairs` or `mixed-pairs` reverses IP endpoints while
+keeping the peer MAC. Mixed pairs use TCP for odd tuples. TCP sends
+repeated ACK data, exercising synthetic retransmissions in each direction.
 
 ### Variable lengths and advancing TCP sequences
 
-Use the following options with the same sender and controller to exercise
-both IP versions, two transport protocols and changing sizes in one run.
-
-```bash
---verbs-flows 55535 --verbs-profile mixed-streams --size caida-b \
-  --cpus "$(seq -s, 0 15)" --verbs-queues 16 --rate 200 --seconds 60 \
-  --latency --wire-samples
-```
-
-In `mixed-streams`, groups of four consecutive tuples use IPv4 UDP, IPv4
-TCP, IPv6 UDP and IPv6 TCP. IPv6 uses a distinct address pair per tuple,
-with sources starting at `2001:db8:18::1` plus the zero-based tuple index,
-and peer `2001:db8:19::1`. Both versions use the same test port convention.
-Each worker owns a disjoint, nearly equal share of the tuples. Within
-that share it chooses a tuple and direction at random, then draws a
-frame size from the selected profile. Fixed sizes also work. The minimum
-frame is 79 B to fit IPv6, TCP and one payload byte. Use at least one
-tuple per TX worker.
-
-The sender updates transport checksums and generates contiguous TCP
-sequence numbers and acknowledgments from cumulative payload bytes in
-each direction. By default these synthetic data streams have zero-filled
-payloads. They omit connection setup, congestion control and application
-logic. Both IP directions travel to a single receiver MAC. The CAIDA
-profiles supply only a length distribution.
-
-The controller compares ordered digests of packet counts and payload
-bytes per tuple and direction. It checks lengths, ACK counts and the
-absence of TCP retransmissions. Inspect `ipv6_packets`, `tcp_packets`,
-`payload_bytes`, `payload_match`, `per_flow_match` and `invalid_rows`.
-The tests in `scripts/ethernet/test_streams.py` decode generated headers
-and check their checksums without a verbs device.
+`mixed-streams` cycles IPv4 UDP, IPv4 TCP, IPv6 UDP and IPv6 TCP by tuple.
+Each TX worker owns a disjoint range. Use at least one tuple per CPU.
+Try `--size caida-b` or `mix-364`. Check directional counts, advancing
+sequences, checksums and payload totals.
 
 ### TCP connection turnover
 
-Use `--verbs-profile mixed-sessions` with the same options to exercise
-connection creation, termination and CSV export during capture. UDP
-continues uninterrupted. Each TCP tuple repeatedly sends 1024 packets
-per connection, with a three-packet handshake, 1017 data packets in
-random directions and a four-packet FIN exchange. The tuple is reused
-immediately. Both directions are synthesized by a single TX worker.
-There is no peer TCP stack, congestion control or TIME_WAIT delay.
-The worker excludes its last 64 tuple selections, capped at half its
-tuple count rounded down. This reduces the risk of sending a new
-handshake in the same post as the previous connection's final ACK.
-Use at least 128 tuples per worker for the full separation.
-
-To stress turnover, add `--verbs-session-packets 128` or another power
-of two from 32 to 4096. Rebuild the sender and copy the matching Python
-scripts to both machines. The count includes the same seven control
-packets per TCP connection. At fixed Gb/s, shorter sessions increase
-both the packet rate and export demand. Report these as distinct workloads
-and compare the controller's recorded length against `session_packets`
-in `tx.json`. Omitting the option preserves the 1024-packet workload.
-
-To isolate the cost of changing the advertised TCP window, use
-`--verbs-windows` with `mixed-sessions`. Frame sizes, packet selection,
-sequence numbers and the seven control packets stay the same. The sender
-recalculates the TCP checksum. Compare the selected profile to
-`windows` in `tx.json`.
-
-| Profile | Window per TCP packet |
-| --- | --- |
-| `fixed` (default) | 8192 in both directions |
-| `endpoint` | 8192 from the initiator and 20480 in reverse |
-| `sliding` | Each endpoint's value plus `256 * ((index // 3) % 16)` bytes |
-| `zero` | 8192 in both directions, with zero at packet indices 9, 22, 35 and every 13 packets thereafter |
-
-Packet indices start at zero on each opening SYN and include both
-directions. These profiles exercise feature updates independently of any
-congestion control or peer response to an advertised zero window.
-
-Use `--verbs-tcp-options` to vary the TCP header layout independently.
-Rebuild the sender and use the matching controller on both machines.
-For example, add `--verbs-tcp-options timestamp --verbs-windows fixed`
-to a tagged `mixed-sessions` pair with `--size mix-364`. Check the
-selected profile against `tcp_options` in `tx.json`.
-
-| TCP option profile | TCP bytes on SYN or SYN-ACK / later | IPv4 control bytes on SYN / later | IPv6 control bytes on SYN / later |
-| --- | ---: | ---: | ---: |
-| `none` (default) | 20 / 20 | 64 / 64 | 78 / 78 |
-| `mss` | 24 / 20 | 64 / 64 | 82 / 78 |
-| `timestamp` | 40 / 32 | 78 / 70 | 98 / 90 |
-
-Control sizes include Ethernet padding and FCS. The timestamp profile
-includes MSS, SACK permitted and window scaling on SYNs. Each endpoint
-advances a logical clock per transmission and echoes the previous peer
-tick. These values exercise the parser independently of the timestamps
-used to measure arrival. Data frames keep the sampled length, so TCP
-timestamps displace 12 payload bytes. This requires frames of at least
-91 bytes, or 98 when tagged. Both CAIDA profiles contain smaller frames.
-The controller checks directional header totals, extrema and payload
-accounting on the full CSV and projected Parquet rows.
-
-The frame profile applies to data packets. The generator paces
-actual wire bytes in batches of 32. The controller derives the expected
-control proportion from each tuple's TX count, including incomplete
-connections. It checks the resulting rate, mean size and histogram.
-Use the default active timeout so that only TCP teardown and shutdown
-split the test connections.
-
-Review `tcp_handshakes`, `tcp_sessions`, `session_match`, `invalid_rows`
-and `bytes_before_stop` alongside the directional packet and byte digests.
-Every complete connection must have two SYNs, two FINs, a handshake,
-normal termination and `four_way_fin`. The last connection on a tuple may
-still be open at shutdown. Its flag counts must match its position in
-the exchange. The active and idle durations must add up to the total
-interarrival time for both closed and partial TCP connections. This
-check catches an omitted final active period even if packet counts match.
-Missing control packets may affect multiple later fields.
+`mixed-sessions` adds three handshake and four FIN-exchange packets per
+completed TCP session. `--verbs-session-packets` defaults to 1024 and takes
+powers of two from 32 to 4096. Compare terminated sessions, handshakes
+and incomplete tails. Use the default active timeout. Vary
+`--verbs-windows fixed|endpoint|sliding|zero` and
+`--verbs-tcp-options none|mss|timestamp`. Stream data requires 79 bytes
+or 86 tagged. TCP timestamps raise these minima to 91 and 98. Include
+shorter control frames when checking mean length and pacing.
 
 ### Changing data in every packet
 
-To exercise the full data area with checksummed, varying bytes, rebuild
-the sender and add `--verbs-tagged` to `mixed-streams` or `mixed-sessions`.
-Data frames must be at least 86 bytes including FCS. Short TCP controls
-are unchanged. Both sender binaries support this option. For example,
-use these options on a qualified 200 Gb/s link.
+Rebuild both senders and update the worker scripts before `--verbs-tagged`.
+Fixed UDP (64 bytes or larger) tags each packet with its TX worker and
+ordinal, followed by zeros. Streams use tuple, direction and ordinal
+with deterministic payloads. Control packets have no tag. All tagged data
+is checksummed. Compare per-flow payloads and counts after readback.
+[Run the independent receiver](../scripts/ethernet/identity_expect.py)
+to detect missing or extra identities, duplicates and reordering.
+
+## Concurrent independent links
+
+Repeat `--lane` with TX, RX, sender link-local IPv6 (or `-`), TX CPUs,
+pollers and helpers. Use disjoint sets per host. Rate is per link.
 
 ```bash
---verbs-flows 30000 --verbs-profile mixed-sessions --size mix-364 \
-  --verbs-tagged --cpus "$(seq -s, 0 15)" --verbs-queues 28 \
-  --rate 200 --seconds 60 --age-bound --wire-samples --require-complete
+python3 -B scripts/ethernet/parallel.py --sender "$SENDER" --receiver "$RECEIVER" \
+  --workdir "$WORKDIR" --size 1518 --rate 100 --seconds 30 --calibration-seconds 5 \
+  --verbs-flows 10000 --verbs-empw --verbs-striding 1048576x64 --require-complete \
+  --lane "$TX0" "$RX0" "$PRIME0" 0,1 0,1 2 \
+  --lane "$TX1" "$RX1" "$PRIME1" 3,4 3,4 5 --out report/benchmarks/pair
 ```
 
-The first eight payload bytes contain a big-endian identifier. Bit 63
-is set. Bits 62–44 hold the low 19 bits of the zero-based tuple ID,
-bit 43 holds the direction and bit 42 holds the high tuple bit.
-Bits 41–0 hold a zero-based packet number. The number
-counts all packets of that tuple across both directions, including
-control packets and previous connections. It restarts with each trial.
-Each remaining eight-byte word is a deterministic function of the
-identifier and its position. A short tail uses the leading bytes of
-that word. The sender includes all bytes in the TCP or UDP checksum.
-
-For a larger stress test use `--verbs-flows 600000` and rebuild both
-sender binaries with the updated `stream_packet.h`. With 28 queues,
-`--reserve-per-queue 24576` allows for the mean of 21,429 tuples per
-queue plus some imbalance. Compare with the 300,000-tuple reference
-separately. Existing trials keep the same wire bytes. Even a single
-tuple at 800 Gb/s for 300 seconds with minimum-size frames uses fewer
-than 2⁴² ordinals. The sender checks this bound before transmitting.
-
-Check `tagged` in `tx.json`. The controller rejects an unexpected sender
-mode. It checks counts and payload byte totals, leaving individual
-identifier and checksum verification to an independent packet capture.
-The bytes do not encode an application protocol.
+Two processes keep overlapping tuples separate. Physical RX wire bytes
+use the span from earliest sender start through last completion on a
+common monotonic clock. Require at least 95% overlap. Check skew, both
+lanes and `exact_stage_counts` individually. The controller syncs exports
+and directories after shutdown and records file hashes.
 
 ### Simultaneous traffic in both directions
 
-Install the same receiver, sender and scripts in the workdir on **both**
-machines. Keep both data ports isolated. On hosts with 16 physical cores
-numbered 0–15, try these additional options for 200 Gb/s per direction.
+Install matching senders and receivers on both hosts. Add `--duplex
+--cpus 8,9,10,11 --verbs-flows 10000 --size 1518 --verbs-queues 8` with
+disjoint workers on each host. Check `forward/` and `reverse/`. Controller
+elapsed time includes SSH overhead. Require 95% overlap and qualify each
+direction. This measures two receivers.
+
+## Interpreting a trial
+
+| Field | Check |
+| --- | --- |
+| `qualified` | Zero generator errors and no delivery shortfalls. Rate, Mpps and mean size within 1%. Counts within 0.1% per physical hop. RX size buckets sum to total and each is within 0.5 percentage points. |
+| `delivery_shortfalls` | Deficits below successful sends in available physical and unicast vport counters. Fixed-size tests also require enough octets and target RX size-bin packets. |
+| `reconciled` | TC matches equal submissions plus ring drops. Exported packets equal submissions. Direct verbs bypasses the ring. Exports must equal parsed updates and cannot exceed completed receives. |
+| `tx_complete` | Verbs only. Demand matches the requested pacing unit. Ordered batch completions, per-worker CPU and packet counts, elapsed time and drain accounting agree. Required for qualification. |
+| `coverage` | Finalized test packets divided by successful sends. Review requested, generated, submitted and completed work separately. Ordered completions retire batches. |
+| `complete` | Qualified, reconciled, exact test total, no reported buffer misses, ring drops, physical or priority discards. TC requires single-segment events. Verbs TX also checks per-tuple digests and applicable session and length checks. |
+
+TC reports `grouped_skbs` and `extra_segments` across matched events,
+including ring drops. A three-segment event adds one group and two extra
+segments. Grouping prevents per-packet verification even with matching
+payload totals. Missing counters also fail `single_segment_events`.
+Use matching receiver scripts, RustiFlow and TC objects.
+
+Read physical, vport, capture, parser and export counts in order. Separate
+background traffic. Direct verbs uses the port miss counter. Kernel netdev
+counters describe the bypassed path. Report PAUSE and PCIe stalls even
+when counts agree. Aggregate counts cannot establish identity.
+
+`test_rows` excludes unrelated flows. Multiple timed expirations are valid.
+A second shutdown for the same tuple across any rotation in one domain
+increments `duplicate_shutdown_rows` and disqualifies the trial. A forward-only
+UDP row with backward packets or a row with no packets fails the direction
+check. Keep receiver and controller scripts at the same revision.
+
+* `--wire-samples` records roughly one-second snapshots, including reverse
+  traffic. Inspect actual intervals. Reject decreases or ambiguous 32-bit
+  miss deltas. Keep evidence of resets and retry in a fresh directory.
+* `--latency` samples feature age every 1021 packets per shard in log₂
+  microsecond buckets. Check maximum, shutdown work and `--age-bound`
+  for direct verbs.
+* Test active output with `--active-timeout 4 --seconds 30`. A strict
+  whole-second comparison first expires at 5 s. Inspect active rows,
+  pre-stop bytes, peak memory and drain time. `--csv-queue-capacity`
+  bounds pending rows per encoder. For direct CSV use `--csv-visibility-ms 5`
+  to bracket newline visibility between successive hardware-clock size
+  samples. Account for `offset_us`. Page-cache visibility precedes durability.
+* Exit 2 flags unqualified load and 3 failed reconciliation.
+  `--require-complete` also fails incomplete trials (4). Inspect every
+  result when several fail. A failed calibration skips live capture.
+
+### Rotation and readback
+
+For either format `--rotate-mib 256` enables [numbered files](configuration.md#file-rotation).
+Allow space on both hosts. After capture, the controller archives each lane's
+complete series in its trial directory and runs packet checks across members.
+Use matching scripts and binaries. Omit `--csv-visibility-ms` and
+`--calibrate-only` for rotation.
+
+For rotated files `export_members` lists each name, byte count and SHA-256
+in numeric order. `export_sha256` hashes this list as compact JSON with
+sorted keys. For a single unrotated file the hash covers its bytes.
+Live size samples include the open member. Reject missing or unfinished
+files, changed schemas, failed transfers and nonzero exits.
+
+Every member must match the pinned 203-column header in order.
+`export_schema_sha256` hashes the comma-joined names without a newline.
+`export_rows` counts all rows, including repeated expirations.
+CSV readback checks complete lines, width, UTC timestamps, signed integers,
+finite doubles and nonempty fields. Single-file CSV runs this check on RX
+during finalization. Rotated CSV runs it on the controller after transfer.
+
+Install DuckDB on the controller and add `--export parquet`. Allow space
+for both copies and a temporary CSV projection. After verifying the file
+hashes the controller checks each member's types and decodes every column
+with a 512 MB DuckDB buffer budget. It then projects the packet/session
+fields and checks that the row count agrees. Require zero `direction_errors`
+for forward and backward counts to reconcile with each row total.
+Decoding alone cannot prove feature values or packet identity.
+`csv_packets` and `csv_size_samples` apply to either format.
+`--parquet-queue-capacity` enables bounded per-shard projection tasks.
+Without it workers project inline. Measure compression and close time.
+
+## Reproducing the 200 Gb/s ladder
+
+Print commands locally. Verify the assumed 16 physical cores, SMT IDs
+16–31 and cache split before running them. Use matching eMPW, striding
+and staged lookup builds. Run one pair at a time.
 
 ```bash
---duplex --rate 200 --seconds 60 --size mtu --verbs-flows 55535 \
-  --verbs-queues 8 --cpus "$(seq -s, 8 15)" --latency
+python3 scripts/ethernet/ladder.py reference --out report/benchmarks/reference \
+  --sender "$SENDER" --receiver "$RECEIVER" --tx "$TX" --rx "$RX" \
+  --workdir "$WORKDIR" --binary "$BINARY" --prime "$SENDER_LINK_LOCAL"
 ```
-
-The first eight allowed CPUs poll RX. The explicit CPU list runs TX on
-each host. Both generators finish initialization before a shared start
-signal. The controller measures the time from the first release through
-both completion acknowledgments, including SSH overhead. The aggregate
-uses the sum of physical RX wire bytes over this interval. Subtracting
-the interval from the sum of sender durations gives a conservative bound
-on overlap, without comparing host clocks. After collecting the port
-counters the controller signals both receivers to stop before waiting for
-either export to finish. It allows each receiver at least 150 seconds
-or twice the requested duration, whichever is longer, for finalization
-and reading the flow file back.
-
-Inspect `forward/` and `reverse/` under both baseline and capture. Both
-directions must qualify independently and overlap by at least 95% of the
-requested duration. Both must pass the delivery and per-tuple checks for
-the aggregate to be complete. A simultaneous 200 Gb/s in each direction
-exercises **two receivers**, each at 200 Gb/s.

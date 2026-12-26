@@ -2,8 +2,9 @@
 """Tier 2 physical benchmark. Qualify the split-host sender before each DarkFlow run."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import csv
+from datetime import datetime
 import hashlib
 from importlib.util import find_spec
 import ipaddress
@@ -22,9 +23,11 @@ import time
 
 from calibrate import (SESSION_PACKETS, STREAM_PROFILES, assess, counters, delta, port_sample,
                        tuple_digest, verbs_device, wire_intervals)
-from gauntlet import NET, SIZES, capture_summary, export_path, frame_mix, start_capture, write_json
+from gauntlet import (NET, SIZES, capture_summary, export_path, frame_mix, member_path, open_member,
+                      rotation_size, series_paths, start_capture, stream_archive, target_pps, write_json)
 
-MAX_VERBS_FLOWS = 600_000
+MAX_VERBS_FLOWS = 1_000_000
+FULL_HEADER_SHA256 = "d2317542cc57f8aef33b11b86074eb0827eeb42886d835b5e223f56cc50eec23"
 
 
 def ssh(host, *cmd):
@@ -42,7 +45,8 @@ def prepare(args):
     if args.sender == args.receiver:
         raise ValueError("Tier 2 requires separate sender and receiver hosts")
     required_mtu = max(frame for frame, _ in frame_mix(args.size)) - 18
-    for role, host, dev in (("tx", args.sender, args.tx), ("rx", args.receiver, args.rx)):
+    endpoints = (("tx", args.sender, args.tx), ("rx", args.receiver, args.rx))
+    for role, host, dev in endpoints:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", dev):
             raise ValueError("invalid interface")
         nic = NET / dev
@@ -59,6 +63,12 @@ def prepare(args):
     if case["rx_mac"] == case["tx_mac"]:
         raise ValueError("use distinct Ethernet endpoints")
     case["worker"] = str(Path(args.workdir) / "calibrate.py")
+    for role, host, dev in endpoints:
+        modes = json.loads(query(host, "python3", "-B", case["worker"], "--check-isolation", dev))
+        if (not isinstance(modes, dict) or set(modes) != {"ipv4", "ipv6"}
+                or any(mode not in ("off", "blackhole") for mode in modes.values())):
+            raise ValueError(f"{host} {dev} did not confirm traffic isolation")
+        case[role + "_isolation"] = modes
     if args.cpus is None:
         case["cpus"] = json.loads(query(args.sender, "python3", "-B", case["worker"],
                                         "--cpus", args.tx))
@@ -82,7 +92,6 @@ def latency_summary(log):
 
 
 def age_summary(log, queues, expected):
-    """Validate packet-weighted group bounds, including any empty queues."""
     counts = [0] * 32
     groups = maximum = 0
     workers = set()
@@ -120,15 +129,20 @@ def ordering_summary(log, queues, window_ns):
 
 
 def striding_summary(log, queues, layout):
-    observed = re.findall(r"Verbs striding queues=(\d+) strides=(\d+) bytes=(\d+)\b", log)
+    observed = re.findall(r"Verbs striding queues=(\d+) strides=(\d+) bytes=(\d+)"
+                          r"(?: interface=(\S+))?$", log, re.M)
     strides, width = layout.split("x")
-    if observed != [(str(queues), strides, width)]:
+    if isinstance(queues, int):
+        valid = len(observed) == 1 and observed[0][:3] == (str(queues), strides, width)
+    else:
+        valid = (len({name for name, _ in queues}) == len(queues) and
+                 observed == [(str(n), strides, width, name) for name, n in queues])
+    if not observed or len(observed) != log.count("Verbs striding ") or not valid:
         raise RuntimeError("unverified striding queue configuration")
     return dict(strides=int(strides), stride_bytes=int(width))
 
 
 def place_receiver(pid, queues, rx_cpus, separate_aux, poll_nice=None):
-    """At readiness each verbs poller owns one of the first N allowed CPUs."""
     allowed = os.sched_getaffinity(pid)
     original = sorted(allowed)[:queues]
     target = rx_cpus or original
@@ -152,8 +166,7 @@ def place_receiver(pid, queues, rx_cpus, separate_aux, poll_nice=None):
         if old != new:
             os.sched_setaffinity(pollers[old], {new})
     if poll_nice is not None:
-        # On Linux nice values are per thread. Keep the controller, export
-        # workers and all unrelated tasks at their original priority.
+        # Linux nice is per thread. Change only the pollers.
         for tid in pollers.values():
             os.setpriority(os.PRIO_PROCESS, tid, poll_nice)
             if os.getpriority(os.PRIO_PROCESS, tid) != poll_nice:
@@ -161,23 +174,48 @@ def place_receiver(pid, queues, rx_cpus, separate_aux, poll_nice=None):
     if separate_aux:
         for tid in others:
             os.sched_setaffinity(tid, spare)
-    placement = dict(polling_cpus=target, auxiliary_cpus=sorted(spare if separate_aux else allowed),
-                     auxiliary_threads=len(others))
+    placement = dict(capture_pid=pid, placement_monotonic_ns=time.monotonic_ns(),
+                     polling_cpus=target, polling_tids=[pollers[cpu] for cpu in original],
+                     auxiliary_cpus=sorted(spare if separate_aux else allowed),
+                     auxiliary_tids=sorted(others), auxiliary_threads=len(others))
     if poll_nice is not None:
         placement["poll_nice"] = poll_nice
     return placement
 
 
-def observe_window(case, export=None):
-    """Sample the same port around either window. Only live windows have an export."""
+def export_counter(path, rotating):
+    """Count each closed file once, including while both hard-link names exist."""
+    completed = 0
+    index = 1
+
+    def size():
+        nonlocal index, completed
+        if not rotating:
+            return path.stat().st_size
+        while True:
+            current = member_path(path, index)
+            try:
+                completed += current.stat().st_size
+                index += 1
+            except FileNotFoundError:
+                try:
+                    return completed + Path(str(current) + ".partial").stat().st_size
+                except FileNotFoundError:
+                    if not current.exists():
+                        return completed
+    return size
+
+
+def observe_window(case, export_size=None):
     samples = []
     port = []
-    track_live_file = export is not None and (
+    track_live_file = export_size is not None and (
         case.get("active_timeout") is not None or case.get("verbs_profile") == "mixed-sessions")
-    start = time.monotonic()
+    start_ns = time.monotonic_ns()
+    start = start_ns / 1_000_000_000
     if case.get("wire_samples"):
         misses = (verbs_device(case["rx"]) / "ports/1/hw_counters/out_of_buffer"
-                  if export is not None and case.get("verbs_queues") else None)
+                  if export_size is not None and case.get("verbs_queues") else None)
         port.append(port_sample(case["rx"], start, misses))
     print("ready", flush=True)
     deadline = start + case["seconds"] + 75
@@ -192,20 +230,21 @@ def observe_window(case, export=None):
         if port:
             port.append(port_sample(case["rx"], start, misses))
         if track_live_file:
-            samples.append([round(time.monotonic() - start, 3), export.stat().st_size])
+            samples.append([round(time.monotonic() - start, 3), export_size()])
     sys.stdin.readline()
     if port:
         port.append(port_sample(case["rx"], start, misses))
     data = {}
     if port:
-        data["wire_samples"] = port
+        data.update(wire_samples=port, observer_start_monotonic_ns=start_ns,
+                    observer_end_monotonic_ns=time.monotonic_ns())
     if samples:
         data["csv_size_samples"] = samples
     return data
 
 
 def sample_csv(samples, path, clock_id):
-    """Bracket a visible file size using the same clock as the RX timestamps."""
+    # Bracket visibility in the RX clock domain.
     before = time.clock_gettime_ns(clock_id) // 1_000
     size = path.stat().st_size
     after = time.clock_gettime_ns(clock_id) // 1_000
@@ -248,6 +287,10 @@ def csv_visibility(samples, log, size):
 
 
 def receive(case):
+    if mask := case.get("receiver_mask"):
+        if not os.sched_getaffinity(0).issuperset(mask):
+            raise ValueError("receiver CPU mask exceeds allowed CPUs")
+        os.sched_setaffinity(0, mask)
     work = Path(__file__).resolve().parent
     os.environ["DARKFLOW_EBPF_DIR"] = str(work)
     if case.get("runtime_workers"):
@@ -273,12 +316,11 @@ def receive(case):
         os.environ.pop("DARKFLOW_PARQUET_QUEUE_CAPACITY", None)
     projection = case.get("projection", "csv")
     args = argparse.Namespace(verbs_queues=case.get("verbs_queues"), binary=str(work / case["binary"]),
-                              active_timeout=case.get("active_timeout"),
+                              active_timeout=case.get("active_timeout"), rotate_mib=case.get("rotate_mib"),
                               rx=case["rx"], export=f"full-{projection}",
                               out=Path(tempfile.mkdtemp(dir=work, prefix="trial-")))
     print(f"Receiver artifacts: {args.out}", file=sys.stderr)
     placement = {}
-    # Keep the optional file observer alive while the receiver flushes.
     with ExitStack() as probes, ExitStack() as cleanup:
         child = start_capture(args, cleanup)
         if case.get("rx_cpus") or case.get("separate_aux") or case.get("poll_nice") is not None:
@@ -286,8 +328,9 @@ def receive(case):
                                        case.get("separate_aux"), case.get("poll_nice"))
         if interval := case.get("csv_visibility_ms"):
             visible = probes.enter_context(watch_csv(args.rx, export_path(args), interval))
-        window = observe_window(case, export_path(args))
-        live_bytes = export_path(args).stat().st_size
+        size = export_counter(export_path(args), args.rotate_mib)
+        window = observe_window(case, size)
+        live_bytes = size()
     summary = capture_summary(args)
     summary.update(placement)
     summary["bytes_before_stop"] = live_bytes
@@ -319,21 +362,122 @@ def receive(case):
             if bounds["upper_us"] < latency["max_age_us"]:
                 raise RuntimeError("group bound below observed sample")
             summary["age_bounds"] = bounds
-    if projection == "parquet":
+    if case.get("synchronized"):
+        start = time.monotonic()
+        base = export_path(args)
+        for path in series_paths(base) if args.rotate_mib else [base]:
+            with open_member(path) as file:
+                os.fsync(file.fileno())
+        directory = os.open(args.out, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        summary["sync_seconds"] = time.monotonic() - start
+    if not args.rotate_mib and (projection == "parquet" or case.get("synchronized")):
         with export_path(args).open("rb") as file:
             summary["export_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
-    else:
-        summary.update(csv_summary(export_path(args), case.get("verbs_flows"),
-                                   case.get("verbs_profile", "udp"), args.active_timeout,
-                                   case.get("verbs_session_packets") or SESSION_PACKETS,
-                                   case.get("verbs_tcp_options")))
+    if projection != "parquet" and not args.rotate_mib:
+        summary.update(export_summary(export_path(args), case))
     summary.update(remote_dir=str(args.out),
                    binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest())
     print(json.dumps(summary))
 
 
+def export_summary(path, case):
+    profile = case.get("verbs_profile", "udp")
+    frame = frame_mix(case["size"])[0][0] if profile == "udp" and case.get("verbs_tagged") else None
+    return csv_summary(path, case.get("verbs_flows"), profile, case.get("active_timeout"),
+                       case.get("verbs_session_packets") or SESSION_PACKETS,
+                       case.get("verbs_tcp_options"), frame, projection=case.get("projection", "csv"))
+
+
+def payload_total(value):
+    total = float(value)
+    if not total.is_integer() or total < 0:
+        raise ValueError("non-integer payload total")
+    return int(total)
+
+
+def field_type(name):
+    if name in {"flow_id", "source_ip", "destination_ip", "source_ip_scope", "destination_ip_scope",
+                "path_locality", "flow_expire_cause", "tcp_close_style", "flags"}:
+        return "VARCHAR"
+    if name in {"timestamp_first", "timestamp_last"}:
+        return "TIMESTAMP WITH TIME ZONE"
+    if name.endswith("_count") or name in {
+        "source_port", "destination_port", "protocol", "ip_version", "flow_duration_us",
+        "tcp_handshake_completed", "tcp_reset_before_handshake", "tcp_reset_after_handshake",
+        "fwd_non_zero_payload_packets", "bwd_non_zero_payload_packets", "icmp_type", "icmp_code",
+        "fwd_init_window_size", "bwd_init_window_size",
+    }:
+        return "BIGINT"
+    return "DOUBLE"
+
+
+def full_schema(columns):
+    if (len(columns) != 203 or any("," in name for name in columns)
+            or hashlib.sha256(",".join(columns).encode()).hexdigest() != FULL_HEADER_SHA256):
+        raise ValueError("unexpected full RustiFlow schema")
+    return [field_type(name) for name in columns]
+
+
+def check_csv_values(row, types):
+    for value, kind in zip(row, types, strict=True):
+        if not value:
+            raise ValueError("empty field")
+        if kind == "DOUBLE":
+            if not math.isfinite(float(value)) or "_" in value:
+                raise ValueError("invalid double")
+        elif kind == "BIGINT":
+            if not -(1 << 63) <= int(value) < 1 << 63 or "_" in value:
+                raise ValueError("invalid integer")
+        elif kind == "TIMESTAMP WITH TIME ZONE":
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{1,6})? UTC", value):
+                raise ValueError("expected UTC timestamp")
+            datetime.fromisoformat(value[:-4])
+
+
+def complete_lines(stream):
+    for line in iter(lambda: stream.readline(1 << 20), ""):
+        if not line.endswith("\n"):
+            raise ValueError(f"unfinished or oversized CSV row in {stream.name}")
+        yield line
+
+
+def csv_rows(path, full_csv):
+    rotated = isinstance(path, list)
+    header = None
+    for member in path if rotated else [path]:
+        with member.open(encoding="utf-8", newline="") as stream:
+            rows = csv.reader(complete_lines(stream) if full_csv else stream, strict=True)
+            columns = next(rows, None)
+            if not columns or (rotated and (len(columns) != 203 or len(set(columns)) != 203)):
+                raise ValueError(f"unexpected CSV schema in {member.name}")
+            if full_csv:
+                types = full_schema(columns)
+            if header is None:
+                header = columns
+                yield header
+            elif columns != header:
+                raise ValueError(f"CSV schema changed in {member.name}")
+            has_rows = False
+            for row in rows:
+                if len(row) != len(header):
+                    raise ValueError(f"incomplete CSV row in {member.name}")
+                if full_csv:
+                    try:
+                        check_csv_values(row, types)
+                    except ValueError as exc:
+                        raise ValueError(f"invalid CSV row in {member.name}:{rows.line_num}: {exc}") from exc
+                has_rows = True
+                yield row
+            if rotated and len(path) > 1 and not has_rows:
+                raise ValueError(f"empty CSV member {member.name}")
+
+
 def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets=SESSION_PACKETS,
-                tcp_options=None):
+                tcp_options=None, udp_frame=None, *, projection=None):
     total = test = 0
     test_rows = active_rows = active_packets = 0
     paired = profile != "udp"
@@ -342,17 +486,20 @@ def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets
     sessions = profile == "mixed-sessions"
     check_options = sessions and tcp_options in ("mss", "timestamp")
     terminated = handshakes = 0
-    payloads = [0] * len(counts) if streams else []
+    payloads = [0] * len(counts) if streams or udp_frame else []
     peers = {"198.19.0.1", "2001:db8:19::1"} if streams else {"198.19.0.1"}
     first_v6 = int(ipaddress.IPv6Address("2001:db8:18::1"))
     tcp_packets = retransmissions = invalid_rows = ipv6_packets = 0
-    with path.open() as stream:
-        rows = csv.reader(stream)
+    row_count = direction_errors = duplicate_shutdown_rows = 0
+    shutdown_seen = bytearray(flows or 65536) if projection else None
+    with closing(csv_rows(path, projection == "csv")) as rows:
         header = next(rows)
         src, dst, proto, sport, count = [header.index(k) for k in
             ("source_ip", "destination_ip", "protocol", "source_port", "packet_count")]
         dport = header.index("destination_port")
-        if active_timeout is not None or sessions:
+        if paired or projection:
+            fwd, bwd = header.index("fwd_packet_count"), header.index("bwd_packet_count")
+        if projection or active_timeout is not None or sessions:
             cause = header.index("flow_expire_cause")
         if check_options:
             fwd_header, bwd_header, minimum, maximum = [header.index(k) for k in (
@@ -363,17 +510,21 @@ def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets
                 "total_fin_flag_count")]
             active, idle, iat = [header.index(k) for k in ("active_total", "idle_total", "iat_total")]
         if paired:
-            fwd, bwd, ack, retx = [header.index(k) for k in (
-                "fwd_packet_count", "bwd_packet_count", "total_ack_flag_count",
-                "flow_retransmission_count")]
+            ack, retx = header.index("total_ack_flag_count"), header.index("flow_retransmission_count")
+        if streams or udp_frame:
+            data, headers, lengths = [header.index(k) for k in (
+                "payload_len_total", "header_len_total", "packet_len_total")]
         if streams:
-            fwd_bytes, bwd_bytes, data, headers, lengths = [header.index(k) for k in (
-                "fwd_payload_len_total", "bwd_payload_len_total", "payload_len_total",
-                "header_len_total", "packet_len_total")]
+            fwd_bytes, bwd_bytes = [header.index(k) for k in (
+                "fwd_payload_len_total", "bwd_payload_len_total")]
         for row in rows:
+            row_count += 1
             packets = int(row[count])
+            if paired or projection:
+                forward, backward = int(row[fwd]), int(row[bwd])
+                valid = packets > 0 and min(forward, backward) >= 0 and forward + backward == packets
+                direction_errors += not valid
             total += packets
-            # DarkFlow takes the orientation of the first data packet.
             reverse = paired and row[src] in peers
             a, b, p, q = (dst, src, dport, sport) if reverse else (src, dst, sport, dport)
             if row[b] not in peers or row[p] != "9":
@@ -394,13 +545,11 @@ def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets
                     raise ValueError("unexpected test tuple")
                 if paired:
                     tcp = profile == "tcp-pairs" or index % 2 == 1
-                    forward, backward = int(row[fwd]), int(row[bwd])
                     if reverse:
                         forward, backward = backward, forward
                     counts[index] += forward
                     counts[flows + index] += backward
-                    # Paired templates repeat one TCP segment. Streams
-                    # advance the sequence space on every data packet.
+                    # Only paired templates repeat the same segment.
                     repeats = 0 if streams else packets - bool(forward) - bool(backward)
                     expected_ack = packets if tcp else 0
                     controls = 0
@@ -412,9 +561,7 @@ def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets
                         handshakes += int(row[handshake])
                         tail = max(0, packets - (session_packets - 4))
                         controls = min(3, packets) + tail
-                        # Both clocks advance from the first observed packet.
-                        # A late packet can move the minimum timestamp earlier,
-                        # so use total IAT instead of the extreme-to-extreme span.
+                        # Late arrivals can widen the timestamp span without advancing IAT.
                         covered = float(row[active]) + float(row[idle])
                         bad_session = (
                             reverse or not 1 <= packets <= session_packets
@@ -426,17 +573,13 @@ def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets
                             or (closed and row[style] != "four_way_fin"))
                     bad_lengths = False
                     if streams:
-                        fb, bb = float(row[fwd_bytes]), float(row[bwd_bytes])
-                        if not fb.is_integer() or not bb.is_integer():
-                            raise ValueError("non-integer payload total")
-                        fb, bb = int(fb), int(bb)
+                        fb, bb = payload_total(row[fwd_bytes]), payload_total(row[bwd_bytes])
                         if reverse:
                             fb, bb = bb, fb
                         payloads[index] += fb
                         payloads[flows + index] += bb
                         transport = packets * (20 if tcp else 8)
                         if check_options and tcp:
-                            # SYN leads each direction, even for incomplete handshakes.
                             normal, syn_size = (20, 24) if tcp_options == "mss" else (32, 40)
                             excess = syn_size - normal
                             transport = packets * normal + min(2, packets) * excess
@@ -458,23 +601,46 @@ def csv_summary(path, flows, profile="udp", active_timeout=None, session_packets
                         retransmissions += int(row[retx])
                 else:
                     counts[index] += packets
+                    if udp_frame:
+                        payload = payload_total(row[data])
+                        payloads[index] += payload
+                        if (payload != packets * (udp_frame - 46) or float(row[headers]) != packets * 8
+                                or float(row[lengths]) != packets * (udp_frame - 18)):
+                            invalid_rows += 1
             elif row[src] != "198.18.0.1":
                 continue
+            if shutdown_seen is not None:
+                if not paired and valid and backward:
+                    direction_errors += 1
+                if row[cause] == "Exporter Shutdown":
+                    key = index if counts else int(row[q])
+                    if not 0 <= key < len(shutdown_seen):
+                        raise ValueError("unexpected test tuple")
+                    duplicate_shutdown_rows += shutdown_seen[key]
+                    shutdown_seen[key] = 1
             test += packets
             test_rows += 1
             if active_timeout is not None and row[cause] == "Active Timeout":
                 active_rows += 1
                 active_packets += packets
     summary = dict(csv_packets=total, exported=test)
+    if projection:
+        summary.update(export_rows=row_count, test_rows=test_rows, direction_errors=direction_errors,
+                       duplicate_shutdown_rows=duplicate_shutdown_rows)
+    if projection == "csv":
+        summary["export_schema_sha256"] = FULL_HEADER_SHA256
     if sessions:
         summary.update(test_rows=test_rows, tcp_sessions=terminated, tcp_handshakes=handshakes)
     if active_timeout is not None:
         summary.update(test_rows=test_rows, active_rows=active_rows, active_packets=active_packets)
     if counts:
         summary["counts_sha256"] = tuple_digest(counts)
+        if streams or udp_frame:
+            summary.update(payload_bytes=sum(payloads), payload_sha256=tuple_digest(payloads))
         if streams:
-            summary.update(payload_bytes=sum(payloads), payload_sha256=tuple_digest(payloads),
-                           ipv6_packets=ipv6_packets)
+            summary["ipv6_packets"] = ipv6_packets
+        if udp_frame:
+            summary["invalid_rows"] = invalid_rows
         if paired:
             active = sum(bool(counts[i] or counts[flows + i]) for i in range(flows))
             summary.update(active_tuples=active, tcp_packets=tcp_packets,
@@ -494,8 +660,7 @@ def capture(case, stop_together=None):
             if not select.select([proc.stdout], [], [], 40)[0] or proc.stdout.readline() != "ready\n":
                 raise RuntimeError("receiver failed to start")
             if stop_together is not None:
-                # Tell both receivers to stop before waiting for either file
-                # readback. A large export can take longer than the trial.
+                # Stop both receivers before either readback.
                 @stop_together.callback
                 def request_stop():
                     proc.stdin.write("\n")
@@ -514,11 +679,10 @@ def capture(case, stop_together=None):
         metrics.update(json.loads(result))
 
 
-def refresh_prime(case, stop, start):
-    """Send one reverse ping on the test interface while the sender is running."""
-    if stop.wait(case["refresh_prime_at"]):
+def reverse_probe(case, stop, start, offset):
+    if stop.wait(max(0, start + offset - time.monotonic())):
         return dict(ok=False, error="sender finished before refresh")
-    record = dict(elapsed=time.monotonic() - start, utc=time.time())
+    record = dict(scheduled=offset, elapsed=time.monotonic() - start, utc=time.time())
     try:
         ping = subprocess.run(ssh(case["receiver"], "env", "LC_ALL=C", "ping", "-6",
                                   "-I", case["rx"], "-c1", "-W2", case["prime"]),
@@ -532,31 +696,70 @@ def refresh_prime(case, stop, start):
     return record
 
 
-def send_load(case, out):
-    def send():
-        return json.loads(query(case["sender"], "sudo", "-n", "python3", "-B", case["worker"],
-                                "--send", json.dumps(case), timeout=case["seconds"] + 40))
+def refresh_prime(case, stop, start):
+    period = case.get("refresh_prime_every")
+    if not period:
+        return reverse_probe(case, stop, start, case["refresh_prime_at"])
+    probes = []
+    for offset in range(period, case["seconds"], period):
+        if time.monotonic() >= start + offset:
+            probes.append(dict(scheduled=offset, ok=False, error="missed reverse probe deadline"))
+            break
+        probes.append(reverse_probe(case, stop, start, offset))
+        if stop.is_set():
+            break
+    expected = (case["seconds"] - 1) // period
+    return dict(ok=len(probes) == expected and all(p["ok"] for p in probes), probes=probes)
 
-    if not case["capture"] or case.get("refresh_prime_at") is None:
-        return send(), None
+
+@contextmanager
+def refresh_during(cases, paths=None):
+    records = [None] * len(cases)
+    active = [i for i, c in enumerate(cases)
+              if c.get("capture") and (c.get("refresh_prime_at") or c.get("refresh_prime_every"))]
+    if not active:
+        yield records
+        return
     stop = Event()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(refresh_prime, case, stop, time.monotonic())
+    with ThreadPoolExecutor(max_workers=len(active)) as pool:
+        start = time.monotonic()
+        pending = {i: pool.submit(refresh_prime, cases[i], stop, start) for i in active}
         try:
-            tx = send()
+            yield records
         finally:
             stop.set()
-            refresh = pending.result()
-            write_json(out / "refresh.json", refresh)
-    return tx, refresh
+            for i, future in pending.items():
+                records[i] = future.result()
+                if paths is not None:
+                    write_json(paths[i] / "refresh.json", records[i])
+
+
+def send_load(case, out):
+    with refresh_during([case], [out]) as records:
+        tx = json.loads(query(case["sender"], "sudo", "-n", "python3", "-B", case["worker"],
+                              "--send", json.dumps(case), timeout=case["seconds"] + 40))
+    return tx, records[0]
+
+
+def prime_link(case, out):
+    if case.get("warmup_udp"):
+        from verify_ingress import SEND, warmup_frame
+
+        frame = warmup_frame(case["tx_mac"], case["rx_mac"])
+        start = time.monotonic()
+        query(case["sender"], "sudo", "-n", "python3", "-c", SEND, case["tx"],
+              "25000", *([frame.hex()] * 4))
+        write_json(out / "warmup.json", dict(frame=frame.hex(), submitted=4, spacing_us=25000,
+                                              controller_s=time.monotonic() - start))
+    if case["prime"]:
+        query(case["receiver"], "ping", "-6", "-I", case["rx"], "-c1", "-W2", case["prime"])
 
 
 def trial(case, out, *, live):
     case = dict(case, capture=live)
     out.mkdir()
     write_json(out / "case.json", case)
-    if case["prime"]:
-        query(case["receiver"], "ping", "-6", "-I", case["rx"], "-c1", "-W2", case["prime"])
+    prime_link(case, out)
     if case.get("duplex"):
         return duplex_trial(case, out, live)
     stats = ("sudo", "-n", "ethtool", "-S", case["rx"])
@@ -565,9 +768,10 @@ def trial(case, out, *, live):
         tx, refresh = send_load(case, out)
         write_json(out / "tx.json", tx)
         after = counters(query(case["receiver"], *stats))
-        # A long calibration can wrap mlx5's 32-bit rx_out_of_buffer.
-        # Retain both readings even when the delta cannot be trusted.
+        # Retain raw counters across 32-bit rx_out_of_buffer wraps.
         write_json(out / "rx-counters.json", dict(before=before, after=after))
+    if live:
+        write_json(out / "capture.json", metrics)
     if case.get("wire_samples"):
         save_intervals([(out, metrics)])
     rx = delta(before, after)
@@ -576,7 +780,6 @@ def trial(case, out, *, live):
 
 
 def save_intervals(recordings):
-    # Keep both directions even if a decrease invalidates the first.
     windows = [(out, metrics.pop("wire_samples")) for out, metrics in recordings]
     for out, samples in windows:
         write_json(out / "wire-samples.json", samples)
@@ -586,8 +789,39 @@ def save_intervals(recordings):
         write_json(out / "wire-intervals.json", wire_intervals(samples))
 
 
+def completed_transmission(case, tx):
+    try:
+        batch = tx["post_batch"]
+        workers = tx["workers"]
+        sent = tx["sent"]
+        elapsed = tx["finish_ns"] - tx["start_ns"]
+        if not (workers and [w["cpu"] for w in workers] == case["cpus"]
+                and 0 < sent == tx["completed"] == tx["generated"]
+                and 0 < batch and tx["completion_events"] * batch == sent
+                and all(0 < w["sent"] == w["completed"] and w["sent"] % batch == 0
+                        and 0 <= w["drain_ns"] <= elapsed for w in workers)
+                and sum(w["sent"] for w in workers) == sent
+                and max(w["drain_ns"] for w in workers) == tx["drain_ns"]
+                and elapsed >= case["seconds"] * 1_000_000_000
+                and round(tx["seconds"] * 1_000_000_000) == elapsed):
+            return False
+        pps = target_pps(case["rate"], case["size"])
+        if case.get("verbs_profile") == "mixed-sessions":
+            hundred = sum((length + 20) * weight for length, weight in frame_mix(case["size"]))
+            return (tx["requested"] is None
+                    and tx["requested_wire_bytes"] == (pps * hundred // 100) * case["seconds"])
+        return tx["requested"] == pps * case["seconds"]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def summarize(case, out, tx, rx, metrics, refresh=None):
     summary = assess(case, tx, rx)
+    if case.get("verbs_flows"):
+        summary["tx_complete"] = completed_transmission(case, tx)
+        if not summary["tx_complete"]:
+            summary["issues"].append("inconsistent verbs completion evidence")
+            summary["qualified"] = False
     if refresh is not None and not refresh["ok"]:
         summary["issues"].append("reverse prime refresh failed or finished late")
         summary["qualified"] = False
@@ -597,10 +831,19 @@ def summarize(case, out, tx, rx, metrics, refresh=None):
         if case.get("projection") == "parquet":
             from parquet_readback import checked_projection
             with checked_projection(case, out, metrics, ssh) as fields:
-                metrics.update(csv_summary(fields, case.get("verbs_flows"),
-                                           case.get("verbs_profile", "udp"), case.get("active_timeout"),
-                                           case.get("verbs_session_packets") or SESSION_PACKETS,
-                                           case.get("verbs_tcp_options")))
+                projected = export_summary(fields, case)
+                if projected["export_rows"] != metrics["export_rows"]:
+                    raise ValueError("incomplete Parquet projection")
+                metrics.update(projected)
+        elif case.get("rotate_mib"):
+            from parquet_readback import archive_series
+            paths = archive_series(case, out, metrics, ssh)
+            metrics.update(export_summary(paths, case))
+        if (metrics.get("export_schema_sha256") != FULL_HEADER_SHA256
+                or any(type(metrics.get(k)) is not int or metrics[k] < 0
+                       for k in ("export_rows", "test_rows", "direction_errors", "duplicate_shutdown_rows"))
+                or metrics["test_rows"] > metrics["export_rows"]):
+            raise ValueError("missing full export validation, check receiver script version")
         summary.update(metrics, sent=tx["sent"], coverage=metrics["exported"] / tx["sent"])
         if "received_frames" in metrics:
             # Raw receive queues bypass the kernel netdev counters.
@@ -613,13 +856,17 @@ def summarize(case, out, tx, rx, metrics, refresh=None):
         else:
             summary["reconciled"] = (metrics["csv_packets"] == metrics["submitted"] and
                                      metrics["matched"] == metrics["submitted"] + metrics["ring_dropped"])
+            summary["single_segment_events"] = all(
+                type(metrics.get(k)) is int and metrics[k] == 0 for k in ("grouped_skbs", "extra_segments"))
         summary["complete"] = (summary["qualified"] and summary["reconciled"] and
+                               summary.get("single_segment_events", True) and
+                               not metrics["direction_errors"] and not metrics["duplicate_shutdown_rows"] and
                                not summary["buffer_misses"] and not metrics.get("ring_dropped") and
                                not summary.get("priority_discards") and not rx.get("rx_discards_phy") and
                                metrics["exported"] == tx["sent"])
         if case.get("verbs_flows"):
             summary["per_flow_match"] = metrics["counts_sha256"] == tx["counts_sha256"]
-            if case.get("verbs_profile") in STREAM_PROFILES:
+            if case.get("verbs_profile") in STREAM_PROFILES or case.get("verbs_tagged"):
                 summary["payload_match"] = metrics["payload_sha256"] == tx["payload_sha256"]
                 summary["per_flow_match"] &= summary["payload_match"]
             if case.get("verbs_profile") == "mixed-sessions":
@@ -632,35 +879,38 @@ def summarize(case, out, tx, rx, metrics, refresh=None):
     return summary
 
 
-def synchronized_senders(cases):
+def synchronized_senders(cases, paths=None):
     with ExitStack() as stack:
         senders = []
         for case in cases:
             cmd = ssh(case["sender"], "sudo", "-n", "python3", "-B", case["worker"],
                       "--send", json.dumps(case))
-            # Keep protocol lines unbuffered. A TextIOWrapper can read ahead
-            # into the JSON result that communicate() must still collect.
+            # Buffered reads can steal JSON from communicate().
             proc = stack.enter_context(subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0))
             senders.append(proc)
         for proc in senders:
             if not select.select([proc.stdout], [], [], 40)[0] or proc.stdout.readline() != b"ready\n":
-                raise RuntimeError("duplex sender failed to start")
-        start = time.monotonic()
-        for proc in senders:
-            proc.stdin.write(b"\n")
-            proc.stdin.flush()
-        for proc in senders:
-            if (not select.select([proc.stdout], [], [], cases[0]["seconds"] + 30)[0] or
-                    proc.stdout.readline() != b"done\n"):
-                raise RuntimeError("duplex sender failed to finish")
-        elapsed = time.monotonic() - start
+                raise RuntimeError("synchronized sender failed to start")
+        with refresh_during(cases, paths) as records:
+            start = time.monotonic()
+            for proc in senders:
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+            for proc in senders:
+                if (not select.select([proc.stdout], [], [], cases[0]["seconds"] + 30)[0] or
+                        proc.stdout.readline() != b"done\n"):
+                    raise RuntimeError("synchronized sender failed to finish")
+            elapsed = time.monotonic() - start
         results = []
-        for proc in senders:
+        for proc, record in zip(senders, records, strict=True):
             output, _ = proc.communicate(timeout=20)
             if proc.returncode:
-                raise RuntimeError("invalid duplex result")
-            results.append(json.loads(output))
+                raise RuntimeError("invalid synchronized result")
+            tx = json.loads(output)
+            if record is not None:
+                tx["refresh"] = record
+            results.append(tx)
         return results, elapsed
 
 
@@ -668,6 +918,7 @@ def duplex_trial(case, out, live):
     reverse = dict(case, sender=case["receiver"], receiver=case["sender"],
                    tx=case["rx"], rx=case["tx"], tx_mac=case["rx_mac"], rx_mac=case["tx_mac"],
                    tx_mbps=case["rx_mbps"], rx_mbps=case["tx_mbps"], prime=None)
+    reverse.update(tx_isolation=case.get("rx_isolation"), rx_isolation=case.get("tx_isolation"))
     cases = [case, reverse]
     with ExitStack() as stack, ExitStack() as stops:
         observe = live or case.get("wire_samples")
@@ -679,13 +930,15 @@ def duplex_trial(case, out, live):
             write_json(path / "case.json", cases[i])
             write_json(path / "tx.json", transmitters[i])
             write_json(path / "rx.json", transmitters[1 - i]["counters"])
+    if live:
+        for path, metrics in zip(directions, captures, strict=True):
+            write_json(path / "capture.json", metrics)
     if case.get("wire_samples"):
         save_intervals(zip(directions, captures, strict=True))
     results = [summarize(cases[i], path, transmitters[i],
                          transmitters[1 - i]["counters"], captures[i] if live else None)
                for i, path in enumerate(directions)]
-    # Use one controller clock around both runs. This includes SSH latency
-    # and makes no assumption that the remote clocks are synchronized.
+    # Controller time includes SSH latency but avoids host clock skew.
     wire_bytes = sum(tx["counters"]["rx_bytes_phy"] + 20 * tx["counters"]["rx_packets_phy"]
                      for tx in transmitters)
     overlap = max(0, sum(tx["seconds"] for tx in transmitters) - elapsed)
@@ -710,13 +963,14 @@ def campaign(args):
         case = prepare(args)
         calibration = case
         if args.calibration_seconds is not None:
-            # Keep the requested live duration even when calibration fails.
             calibration = dict(case, seconds=args.calibration_seconds, capture_seconds=args.seconds)
         baseline = trial(calibration, args.out / f"{index}-baseline", live=False)
         if not baseline["qualified"]:
             status = max(status, 2)
             continue
         if not args.calibrate_only:
+            if prepare(args) != case:
+                raise RuntimeError("link, isolation or CPU selection changed after calibration")
             result = trial(case, args.out / f"{index}-capture", live=True)
             if not result["qualified"]:
                 status = max(status, 2)
@@ -741,20 +995,30 @@ def parse_args(argv):
     parser.add_argument("--pktgen-no-timestamp", action="store_true",
                         help="omit the Linux pktgen payload timestamp")
     parser.add_argument("--rate", type=float, required=True, help="offered Gb/s")
-    parser.add_argument("--seconds", type=int, default=5)
+    parser.add_argument("--seconds", type=int, default=5,
+                        help="window duration, 1–300 s or up to 3600 s for live verbs TX")
     parser.add_argument("--calibration-seconds", type=int,
-                        help="duration of each capture-off window (default: same as --seconds)")
+                        help="capture-off duration, same as --seconds or up to 10 s for runs over 300 s")
     parser.add_argument("--active-timeout", type=int,
                         help="force periodic flow turnover during capture (whole seconds)")
+    parser.add_argument("--warmup-udp", action="store_true",
+                        help="send four distinct-port IPv4 UDP warm-up frames before each window")
     parser.add_argument("--prime", help="sender link-local IPv6 to ping from RX before sampling")
-    parser.add_argument("--refresh-prime-at", type=int, metavar="SECONDS",
-                        help="repeat --prime this many seconds into each live sender command")
-    parser.add_argument("--binary", default="darkflow", help="executable in the receiver workdir")
+    refresh = parser.add_mutually_exclusive_group()
+    refresh.add_argument("--refresh-prime-at", type=int, metavar="SECONDS",
+                         help="repeat --prime this many seconds into each live sender command")
+    refresh.add_argument("--refresh-prime-every", type=int, metavar="SECONDS",
+                         help="repeat --prime at this interval during each live sender command")
+    parser.add_argument("--binary", default="rustiflow", help="executable in the receiver workdir")
     parser.add_argument("--duplex", action="store_true", help="send concurrently in both directions")
     parser.add_argument("--verbs-flows", type=int,
                         help=f"use verbs TX with 1–{MAX_VERBS_FLOWS} randomized tuples")
+    parser.add_argument("--verbs-seed", type=int,
+                        help="nonzero 32-bit seed for untagged verbs UDP tuple selection")
+    parser.add_argument("--verbs-hot-percent", type=int,
+                        help="target share of untagged verbs UDP on the first tuple (1–99)")
     parser.add_argument("--verbs-tagged", action="store_true",
-                        help="include packet IDs and changing checksummed data in mixed streams or sessions")
+                        help="add checksummed packet IDs to fixed-size UDP or mixed streams and sessions")
     parser.add_argument("--verbs-empw", action="store_true",
                         help="use the mlx5 multi-packet verbs_tx_empw sender")
     parser.add_argument("--verbs-profile", choices=("udp", "tcp-pairs", "mixed-pairs", *STREAM_PROFILES),
@@ -783,6 +1047,8 @@ def parse_args(argv):
                         help="request prefetch on a staged-flow-lookup build")
     parser.add_argument("--export", dest="projection", choices=("csv", "parquet"), default="csv",
                         help="full output format (Parquet readback needs local DuckDB)")
+    parser.add_argument("--rotate-mib", type=rotation_size,
+                        help="rotate and archive complete output files at this soft MiB target")
     parser.add_argument("--csv-queue-capacity", type=int, help="pending CSV records per encoder")
     parser.add_argument("--parquet-queue-capacity", type=int,
                         help="pending Parquet records per shard, default inline projection")
@@ -804,8 +1070,14 @@ def parse_args(argv):
         sizes = frame_mix(args.size)
     except ValueError as error:
         parser.error(str(error))
-    if not 1 <= args.seconds <= 300 or not 1 <= args.rate <= 800:
-        parser.error("use 1–300 seconds and 1–800 Gb/s")
+    maximum = 3600 if args.verbs_flows and not args.calibrate_only else 300
+    if not 1 <= args.seconds <= maximum or not 1 <= args.rate <= 800:
+        parser.error(f"use 1–{maximum} seconds and 1–800 Gb/s")
+    if args.seconds > 300:
+        args.wire_samples = True
+        if args.calibration_seconds is None:
+            # Keep even a minimum-frame calibration below 2^32 offered packets.
+            args.calibration_seconds = min(10, int(((1 << 32) - 1) * 84 * 8 / (args.rate * 1e9)))
     if args.calibration_seconds is not None:
         if not 1 <= args.calibration_seconds <= 300:
             parser.error("--calibration-seconds must be in 1–300")
@@ -819,11 +1091,19 @@ def parse_args(argv):
         parser.error("pktgen flags cannot be combined with --verbs-flows")
     if args.pktgen_unshared and args.burst != 1:
         parser.error("--pktgen-unshared requires --burst 1")
-    if args.verbs_tagged and (not args.verbs_flows or args.verbs_profile not in STREAM_PROFILES
-                              or min(size for size, _ in sizes) < 86):
-        parser.error("--verbs-tagged requires mixed-streams or mixed-sessions and data frames >= 86 bytes")
+    if args.verbs_tagged:
+        stream = args.verbs_profile in STREAM_PROFILES and min(n for n, _ in sizes) >= 86
+        if not args.verbs_flows or (args.verbs_profile != "udp" and not stream):
+            parser.error("--verbs-tagged requires fixed-size verbs UDP or mixed streams/sessions >= 86 bytes")
     if args.verbs_empw and not args.verbs_flows:
         parser.error("--verbs-empw requires --verbs-flows")
+    if args.verbs_seed is not None or args.verbs_hot_percent is not None:
+        if not args.verbs_flows or args.verbs_tagged or args.verbs_profile != "udp":
+            parser.error("--verbs-seed and --verbs-hot-percent require untagged verbs UDP")
+        if args.verbs_seed is not None and not 1 <= args.verbs_seed < 2**32:
+            parser.error("--verbs-seed must be a nonzero 32-bit unsigned integer")
+        if args.verbs_hot_percent is not None and (args.verbs_flows < 2 or not 1 <= args.verbs_hot_percent < 100):
+            parser.error("--verbs-hot-percent requires 1–99 and at least two tuples")
     if args.verbs_profile != "udp" and not args.verbs_flows:
         parser.error("paired profiles require --verbs-flows")
     if args.verbs_session_packets is not None and args.verbs_profile != "mixed-sessions":
@@ -880,13 +1160,19 @@ def parse_args(argv):
         parser.error("select distinct nonnegative CPUs")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.binary):
         parser.error("--binary must be a filename inside the receiver workdir")
+    if args.warmup_udp and (args.duplex or args.verbs_profile != "udp"):
+        parser.error("--warmup-udp requires one-way IPv4 UDP traffic")
     if args.prime and not ipaddress.IPv6Address(args.prime).is_link_local:
         parser.error("--prime requires the sender's link-local IPv6 address")
-    if args.refresh_prime_at is not None:
+    for interval in (args.refresh_prime_at, args.refresh_prime_every):
+        if interval is None:
+            continue
         if not args.prime or args.duplex or args.calibrate_only:
-            parser.error("--refresh-prime-at requires --prime and a one-way live trial")
-        if not 0 < args.refresh_prime_at < args.seconds:
-            parser.error("--refresh-prime-at must fall inside the live window")
+            parser.error("reverse refresh requires --prime and a one-way live trial")
+        if not 0 < interval < args.seconds:
+            parser.error("reverse refresh must fall inside the live window")
+    if args.rotate_mib and (args.calibrate_only or args.csv_visibility_ms is not None):
+        parser.error("--rotate-mib requires live capture without --csv-visibility-ms")
     if args.csv_visibility_ms is not None:
         if (not args.verbs_queues or args.projection != "csv" or args.calibrate_only
                 or not 1 <= args.csv_visibility_ms <= 1000):
@@ -899,6 +1185,8 @@ def parse_args(argv):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--receive"]:
         receive(json.loads(sys.argv[2]))
+    elif sys.argv[1:2] == ["--archive"]:
+        stream_archive(*sys.argv[2:])
     elif sys.argv[1:2] == ["--wire-only"]:
         print(json.dumps(observe_window(json.loads(sys.argv[2]))))
     else:

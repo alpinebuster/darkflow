@@ -21,7 +21,11 @@ darkflow -c config.toml pcap trace.pcap                          # settings from
 darkflow                                                         # interactive TUI
 ```
 
-See the [configuration guide](docs/configuration.md) for deployment choices, advanced settings and measurements.
+Open the settings editor with `rustiflow` or see `rustiflow --help`.
+To load [TOML](config.toml) instead of global settings, run
+`rustiflow -c config.toml pcap trace.pcap` in a fresh output directory.
+Missing files and unknown options fail before export. Capture options
+follow the command. See [configuration and resource limits](docs/configuration.md).
 
 ## Feature sets
 
@@ -29,7 +33,8 @@ Select a set with `-f`.
 
 | Set | Columns | Notes |
 | --- | ---: | --- |
-| `basic` | 10 | Flow key, timestamps, duration, and expiration cause |
+| `basic` | 10 | Key, timestamps, duration and expiration |
+| `rustiflow` | 203 | Full set including TCP quality, retransmissions and IP context |
 | `cic` | 100 | CICFlowMeter-style |
 | `cidds` | 10 | CIDDS-style |
 | `nfstream` | 71 | NFStream-inspired |
@@ -71,11 +76,13 @@ See the [feature definitions and compatibility notes](docs/unsw-nb15.md).
 
 ## Output
 
-| `-o` | Result |
-| --- | --- |
-| `parquet` (default) | Typed, Snappy-compressed Apache Parquet. Without `--export-path` it writes `output.parquet` and refuses to overwrite an existing one. An explicit path is overwritten. |
-| `csv` | Defaults to `output.csv` with the same overwrite rules as Parquet. Add `--header` for a header row. |
-| `print` | Console output. `--header` applies. |
+Default Snappy Parquet uses UTC microsecond timestamps. CSV and `-o print`
+accept `--header`. The implicit `output.parquet` and `output.csv` paths
+protect existing files. **Explicit paths can overwrite files.** File exports
+reject aliases of the opened capture and configuration files.
+[Rotation](docs/configuration.md#file-rotation) publishes numbered members
+after complete chunks, for example `flows.000001.parquet`. The size target
+is approximate. Use a fresh series on a filesystem with hard links.
 
 Parquet embeds the feature names and types, even for empty captures. Fields
 shown as UTC dates in CSV are UTC microsecond timestamps in Parquet. Sorted
@@ -178,9 +185,10 @@ final row:
 
 ## Realtime capture
 
-Realtime capture is Linux-only and needs root or `CAP_BPF`, `CAP_NET_ADMIN` and
-`CAP_PERFMON`. It attaches tc classifiers for ingress and, unless
-`--ingress-only` is given, egress. It detaches them on exit.
+On Linux, `rustiflow inspect --json` lists visible interfaces and build
+options without opening a capture or output. Pass names to restrict discovery,
+for example `rustiflow inspect eth0 eth1`. RX and TX are kernel queue counts.
+A matching RDMA port and clock do not guarantee direct queue support.
 
 ![DF Architecture Realtime](./docs/figures/realtime.png)
 
@@ -191,11 +199,18 @@ events and packets processed by the flow workers disagree.
 When updating a manual installation, update the executable before replacing
 the eBPF objects.
 
-Run `python3 docs/profiling/nic_inventory.py INTERFACE` in the capture
-namespace for a read-only [NIC inventory](docs/profiling/README.md#hardware-inventory-and-capture-accounting).
-Missing fields mean unknown. Veth speed is a software readback.
+TC counts kernel events. When GRO or GSO groups several segments into
+one event, RustiFlow reports the extra segments at shutdown. Their
+individual timestamps and packet features cannot be recovered.
 
-### Promiscuous capture
+**[Direct verbs](docs/profiling/verbs.md) diverts traffic away from the kernel.
+Use only isolated test interfaces.** Build with `--features verbs-ingress`.
+Run `sudo rustiflow -f rustiflow realtime eth1 --backend verbs` for
+ingress only. Use `--threads` before `realtime` for one to 32 mlx5 queues.
+Use `realtime eth1 --backend verbs --verify-rss` to check the queue
+assignment of decoded packets. Use untagged traffic without IPv4
+fragmentation. Packets outside the hardware filter remain invisible.
+See [receiver settings](docs/profiling/experiments.md).
 
 A physical NIC drops unicast frames addressed to other MAC addresses. On a tap,
 SPAN/mirror port, or backbone link, pass `--promiscuous`. DarkFlow joins a
@@ -308,9 +323,8 @@ A missing file in that directory is an error.
 
 ### Debian package
 
-`debian/` repackages a bundle into `/usr` without rebuilding. The bundle
-version must match `debian/changelog`, and the bundle must be built on
-bookworm.
+Use a bookworm bundle matching `debian/changelog`. From the repository root
+with the archive in the current directory, run
 
 ```bash
 DARKFLOW_BUNDLE=/path/to/darkflow-<version>-x86_64-linux.tar.gz dpkg-buildpackage -b -uc -us
@@ -336,8 +350,7 @@ under `/var/lib/darkflow/<interface>/`. For a `/usr/local` install, use
 
 ### Container
 
-Docker Desktop is not supported, because its `--network host` attaches to a VM
-rather than the host.
+Use a Linux host for live capture. Docker Desktop attaches to its VM.
 
 ```bash
 docker build -t darkflow .                     # Ubuntu 24.04 runtime
@@ -351,7 +364,7 @@ docker run --rm --privileged --network host -v "$PWD:/app" darkflow \
 
 ### Building a release bundle
 
-The canonical bundle comes from the Dockerfile's bookworm stage:
+Build the standard bundle with the Dockerfile’s bookworm stage.
 
 ```bash
 docker build --target bundle \
@@ -387,7 +400,7 @@ build, pass `--build-arg DARKFLOW_TARGET_CPU=<cpu>`.
 ### Build, run, test
 
 ```bash
-cargo build --release                            # includes standard TC on native Linux with prerequisites
+cargo build --release --locked
 cargo xtask run -- --help                        # build and show CLI options
 cargo test -p darkflow
 ```
@@ -409,14 +422,13 @@ logs.
 ### Large offline captures
 
 Linux x86-64 and AArch64 builds can add `--features io-uring-prefetch`
-for regular captures of at least 256 MiB. Benchmark [cold and warm reads](docs/profiling/throughput.md#offline-files)
+for regular captures of at least 256 MiB. Benchmark [cold and warm reads](docs/profiling/README.md#offline-files)
 on your storage. Failed hints fall back to ordinary reads.
 
-### Replay benchmark
+### Benchmarking and profiling
 
-`replay-bench` measures the realtime userspace pipeline without root, traffic,
-or eBPF. It drains synthetic eBPF events through the same per-source
-batching, dispatch, shard flow tables, and exporter as `realtime`:
+For a local CPU check, run the [userspace replay](docs/profiling/README.md#userspace-replay)
+without root. It includes flow updates and writer shutdown.
 
 ```bash
 cargo build --release

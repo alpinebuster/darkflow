@@ -1,7 +1,5 @@
-// Wire format for the isolated Tier 2 traffic profiles. Header construction
-// is independent of the NIC so checksum and sequence tests can run offline.
-#ifndef DARKFLOW_STREAM_PACKET_H
-#define DARKFLOW_STREAM_PACKET_H
+#ifndef RUSTIFLOW_STREAM_PACKET_H
+#define RUSTIFLOW_STREAM_PACKET_H
 
 #include <arpa/inet.h>
 #include <endian.h>
@@ -16,7 +14,7 @@
 enum packet_profile { UDP, TCP_PAIRS, MIXED_PAIRS, MIXED_STREAMS, MIXED_SESSIONS };
 enum window_profile { FIXED_WINDOW, ENDPOINT_WINDOWS, SLIDING_WINDOWS, ZERO_WINDOWS };
 enum option_profile { NO_OPTIONS, MSS_OPTIONS, TIMESTAMP_OPTIONS };
-enum { PORTS = 55535, SESSION_PACKETS = 1024, MAX_FLOWS = 600000, TAG_ORDINAL_BITS = 42 };
+enum { PORTS = 55535, SESSION_PACKETS = 1024, MAX_FLOWS = 1000000, TAG_ORDINAL_BITS = 42 };
 _Static_assert(MAX_FLOWS <= (1u << 20), "tuple ID exceeds the payload tag");
 
 struct segment {
@@ -25,9 +23,7 @@ struct segment {
     uint8_t flags;
 };
 
-// Each tuple is owned by one TX queue. SYN and FIN each consume one byte
-// of sequence space in addition to the accumulated data in that direction.
-// packets is a validated power of two including the seven control packets.
+// One queue per tuple. Session length is a power of two including seven controls.
 static inline struct segment sized_session_segment(unsigned id, uint64_t ordinal, unsigned size,
                                                    unsigned reverse, uint64_t client,
                                                    uint64_t server, unsigned packets) {
@@ -57,7 +53,6 @@ static inline struct segment session_segment(unsigned id, uint64_t ordinal, unsi
     return sized_session_segment(id, ordinal, size, reverse, client, server, SESSION_PACKETS);
 }
 
-// Window-only controls leave the random tuple and byte streams unchanged.
 static inline uint16_t advertised_window(enum window_profile profile, unsigned reverse,
                                          unsigned step) {
     unsigned base = reverse ? 20480 : 8192;
@@ -70,8 +65,7 @@ static inline uint16_t advertised_window(enum window_profile profile, unsigned r
     return 8192;
 }
 
-// Called only on even-sized headers and pseudo-headers. Zero-filled
-// payloads, including those with an odd byte count, add nothing.
+// Only even-sized headers contribute. Payload starts zeroed.
 static uint32_t word_sum(const void *data, size_t length) {
     const uint8_t *bytes = data;
     uint32_t sum = 0;
@@ -87,9 +81,7 @@ static uint16_t checksum(const void *data, size_t length, uint32_t sum) {
     return htons(~sum);
 }
 
-// MSS advertises the IP MTU less the fixed headers. The optional TS
-// clock ticks once per sent packet in each direction and echoes the
-// peer's latest tick. An opening SYN never echoes a previous connection.
+// Tick per packet in each direction and never echo across connections.
 static inline unsigned write_options(uint8_t *p, enum option_profile options, unsigned mtu,
                                      int v6, uint8_t flags, uint32_t sent, uint32_t received) {
     uint8_t *start = p;
@@ -122,9 +114,7 @@ static inline unsigned max_stream_header(enum option_profile options) {
     return 74 + (options == TIMESTAMP_OPTIONS ? 20 : options == MSS_OPTIONS ? 4 : 0);
 }
 
-// Use zero-initialized storage at least max_stream_header(options) bytes
-// for dynamic slots. A previous lap may have left a longer TCP header.
-// Extend only pure control frames. Data options displace payload bytes.
+// Zeroed slots must fit max_stream_header(options), even after a shorter header.
 static inline unsigned build_option_frame(uint8_t *frame, struct ether_header eth,
                                           enum packet_profile profile, unsigned id,
                                           struct segment *seg, uint16_t window,
@@ -213,20 +203,43 @@ static inline unsigned build_frame(uint8_t *frame, struct ether_header eth, enum
     return build_window_frame(frame, eth, profile, id, seg, 8192);
 }
 
-// The first eight payload bytes identify a complete data packet within
-// its tuple. Both directions share a position, including control records.
-// Keep the low 19 ID bits and direction in their original positions.
-// ID bit 19 uses bit 42, above the bounded per-tuple packet ordinal.
+// ID bit 19 uses bit 42 above the ordinal to preserve the original layout.
+static inline uint64_t packet_tag(unsigned id, unsigned reverse, uint64_t ordinal) {
+    return UINT64_C(1) << 63 | (uint64_t)(id & 0x7ffff) << 44 |
+           (uint64_t)reverse << 43 | (uint64_t)(id >> 19) << TAG_ORDINAL_BITS | ordinal;
+}
+
+enum { UDP4_HEADER = ETH_HLEN + 20 + 8 };
+struct tagged_udp {
+    uint8_t header[UDP4_HEADER];
+    uint32_t sum;
+};
+
+static inline void prepare_udp(struct tagged_udp *t, struct ether_header eth, unsigned id,
+                               unsigned size) {
+    build_frame(t->header, eth, UDP, id, (struct segment){.size = size});
+    unsigned length = size - UDP4_HEADER + 8;
+    t->sum = word_sum(t->header + UDP4_HEADER - 16, 16) + IPPROTO_UDP + length;
+}
+
+// Each DMA slot starts zeroed and only the header and tag change on reuse.
+static inline void tag_udp(uint8_t *frame, const struct tagged_udp *t, unsigned id, uint64_t position) {
+    uint64_t tag = htobe64(packet_tag(id, 0, position));
+    uint16_t check = checksum(&tag, sizeof(tag), t->sum);
+    if (!check) check = 0xffff;
+    memcpy(frame, t->header, UDP4_HEADER);
+    memcpy(frame + UDP4_HEADER - 2, &check, sizeof(check));
+    memcpy(frame + UDP4_HEADER, &tag, sizeof(tag));
+}
+
+// Both stream directions share a per-tuple position, including control records.
 static inline void tag_payload(uint8_t *frame, unsigned id, struct segment seg, uint64_t ordinal,
                                unsigned length) {
     if (!length) return; // SYN, FIN and pure ACK segments have no payload.
-    uint64_t tag = UINT64_C(1) << 63 | (uint64_t)(id & 0x7ffff) << 44 |
-                   (uint64_t)seg.reverse << 43 | (uint64_t)(id >> 19) << TAG_ORDINAL_BITS | ordinal;
+    uint64_t tag = packet_tag(id, seg.reverse, ordinal);
     uint8_t *body = frame + seg.size - length;
     uint64_t word = htobe64(tag);
     memcpy(body, &word, sizeof(word));
-    // Generate the rest from the tag. A counter-based mixer means no
-    // mutable PRNG state or shared payload buffer on the sending path.
     for (unsigned i = 8; i < length; i += 8) {
         uint64_t x = tag + (i / 8) * UINT64_C(0x9e3779b97f4a7c15);
         x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
@@ -235,10 +248,7 @@ static inline void tag_payload(uint8_t *frame, unsigned id, struct segment seg, 
         memcpy(body + i, &word, length - i < 8 ? length - i : 8);
     }
 
-    // build_frame has already checksummed the headers and pseudo-header
-    // for a zero body. Include every data byte, padding an odd tail only
-    // in the checksum. Locate the field from the start of TCP or UDP
-    // so a variable TCP data offset cannot move it into the options.
+    // Add the payload to the existing pseudo-header sum. Pad odd tails only here.
     uint8_t *field = frame + ETH_HLEN + ((id & 2) ? 40 : 20) + ((id & 1) ? 16 : 6);
     uint16_t old;
     memcpy(&old, field, sizeof(old));

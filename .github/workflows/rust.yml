@@ -20,10 +20,8 @@ jobs:
 
     - name: Check Tier 2 benchmark logic offline
       working-directory: scripts/ethernet
-      run: python3 -B -m unittest test_calibrate test_benchmark
+      run: python3 -B -m unittest test_calibrate test_benchmark test_senders test_parallel
 
-    # rust-toolchain.toml files pin the userspace stable and eBPF nightly
-    # toolchains; install exactly those instead of a floating channel.
     - name: Install pinned Rust toolchains
       run: |
         rustup toolchain install
@@ -51,8 +49,15 @@ jobs:
           test -s target/release/build/darkflow-*/out/bpfel-unknown-none/release/darkflow-ebpf-$family
         done
 
-    # Opt-in experiments (docs/profiling/experiments.md) are not in default
-    # builds; build and test them here so they cannot break silently.
+    - name: Verify CSV and Parquet fields against deterministic captures
+      env:
+        RUSTIFLOW_BIN: target/release/rustiflow
+      run: |
+        python3 -m venv "$RUNNER_TEMP/pcap-oracle"
+        python="$RUNNER_TEMP/pcap-oracle/bin/python"
+        "$python" -m pip install --only-binary=:all: duckdb==2.0.1
+        "$python" -B -m unittest -v scripts.verification.test_pcap
+
     - name: Build the experimental eBPF object
       working-directory: ebpf-ipv6
       run: |

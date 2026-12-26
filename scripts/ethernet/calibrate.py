@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Measure split-host Ethernet delivery on an isolated, directly cabled link."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -12,7 +11,8 @@ import subprocess
 import sys
 import time
 
-from gauntlet import NET, PG, configure_pktgen, frame_mix, target_pps, wire_bytes, worker_totals
+from gauntlet import (NET, PG, check_isolation, configure_pktgen, frame_mix, target_pps,
+                      wire_bytes, worker_totals)
 
 STREAM_PROFILES = ("mixed-streams", "mixed-sessions")
 SESSION_PACKETS = 1024
@@ -20,7 +20,6 @@ PRIORITY_DISCARD = re.compile(r"rx_prio\d+_(?:buf|cong)_discard")
 
 
 def session_totals(counts, session_packets=SESSION_PACKETS, tcp_options=None):
-    """Derive control-frame counts from TX counts, including unfinished sessions."""
     flows = len(counts) // 2
     controls = [0, 0]
     syns = [0, 0]
@@ -40,7 +39,6 @@ def session_totals(counts, session_packets=SESSION_PACKETS, tcp_options=None):
 
 
 def control_frames(tx, tcp_options):
-    """Ethernet bytes including FCS and packet share of each control size."""
     if not tx["sent"]:
         return []
     sizes = {"mss": (4, 0), "timestamp": (20, 12)}
@@ -59,7 +57,11 @@ def counters(raw):
     return {name: int(value) for name, value in
             re.findall(r"^\s*(\w+): (\d+)$", raw, re.M)
             if name.endswith("_phy") or PRIORITY_DISCARD.fullmatch(name)
-            or name in ("rx_packets", "tx_packets", "rx_out_of_buffer", "rx_steer_missed_packets")}
+            or re.fullmatch(r"(?:rx|tx)_vport_(?:uni|multi|broad)cast_(?:packets|bytes)", name)
+            or re.fullmatch(r"rx_prio\d+_discards", name)
+            or name in ("rx_packets", "tx_packets", "rx_out_of_buffer", "rx_steer_missed_packets",
+                        "rx_global_pause_duration", "tx_global_pause_duration",
+                        "outbound_pci_stalled_rd_events", "outbound_pci_stalled_wr_events")}
 
 
 def delta(before, after):
@@ -75,6 +77,9 @@ def port_sample(interface, start, verbs_misses=None):
     stats = counters(subprocess.check_output(["ethtool", "-S", interface], text=True, timeout=5))
     sample = dict(packets=stats["rx_packets_phy"], bytes=stats["rx_bytes_phy"],
                   pauses=stats["tx_pause_ctrl_phy"], discards=stats["rx_discards_phy"])
+    sample.update((key, value) for key, value in stats.items()
+                  if "_vport_" in key or key in ("tx_packets_phy", "tx_bytes_phy",
+                                                   "tx_multicast_phy", "tx_broadcast_phy"))
     if "rx_out_of_buffer" in stats:
         sample["netdev_buffer_misses"] = stats["rx_out_of_buffer"]
     # Keep priorities separate until after the reset check in delta().
@@ -105,34 +110,69 @@ def wire_intervals(samples):
     return intervals
 
 
+RX_BINS = {64: "64", 127: "65_to_127", 255: "128_to_255", 511: "256_to_511",
+           1023: "512_to_1023", 1518: "1024_to_1518", 2047: "1519_to_2047",
+           4095: "2048_to_4095", 8191: "4096_to_8191", 10239: "8192_to_10239"}
+
+
+def frame_counter(frame):
+    bucket = next(label for upper, label in RX_BINS.items() if frame <= upper)
+    return f"rx_{bucket}_bytes_phy"
+
+
+def delivery_shortfalls(size, tx, rx, controls):
+    """Unfiltered counters must cover at least the submitted unicast workload."""
+    sent = tx["sent"]
+    mix = frame_mix(size)
+    minimums = dict(tx_packets_phy=sent, rx_packets_phy=sent,
+                    tx_vport_unicast_packets=sent, rx_vport_unicast_packets=sent)
+    if len(mix) == 1 and not controls:
+        frame = mix[0][0]
+        minimums[frame_counter(frame)] = sent
+        for side in ("tx", "rx"):
+            minimums[f"{side}_bytes_phy"] = sent * frame
+            minimums[f"{side}_vport_unicast_bytes"] = sent * (frame - 4)
+    shortfalls = {}
+    for key, minimum in minimums.items():
+        counters = tx["counters"] if key.startswith("tx_") else rx
+        if key in counters and counters[key] < minimum:
+            shortfalls[key] = minimum - counters[key]
+    return shortfalls
+
+
 def check_histogram(size, rx, controls=()):
-    """Match mlx5 physical size buckets, coalescing bins shared by two IMIX sizes."""
-    bins = {64: "64", 127: "65_to_127", 255: "128_to_255", 511: "256_to_511",
-            1023: "512_to_1023", 1518: "1024_to_1518", 2047: "1519_to_2047",
-            4095: "2048_to_4095", 8191: "4096_to_8191", 10239: "8192_to_10239"}
     expected = {}
     data_share = 1 - sum(share for _, share in controls)
     shares = [(frame, share * data_share) for frame, share in frame_mix(size)]
     shares.extend((frame, 100 * share) for frame, share in controls)
     for frame, share in shares:
-        bucket = next(label for upper, label in bins.items() if frame <= upper)
-        key = f"rx_{bucket}_bytes_phy"
+        key = frame_counter(frame)
         expected[key] = expected.get(key, 0) + share
     count = rx["rx_packets_phy"]
-    # These buckets are disjoint. A per-bucket tolerance alone can hide a
-    # stale counter or a sizeable unexpected tail spread across a mix.
+    # Also bound aggregate error across disjoint buckets.
     observed = {f"rx_{label}_bytes_phy": rx.get(f"rx_{label}_bytes_phy", 0)
-                for label in bins.values()}
+                for label in RX_BINS.values()}
     return (count > 0 and sum(observed.values()) == count and expected.keys() <= rx.keys()
             and all(abs(frames * 100 / count - expected.get(key, 0)) <= .5
                     for key, frames in observed.items()))
 
 
-def pktgen_flags_match(case, reports):
-    """Verify opt-in sender settings on every queue, including older remote workers."""
-    if set(reports) != {f"{case['tx']}@{cpu}" for cpu in case["cpus"]}:
+def pktgen_workers_match(case, tx):
+    reports = tx.get("reports")
+    workers = [f"{case['tx']}@{cpu}" for cpu in case["cpus"]]
+    if not isinstance(reports, dict) or len(reports) != len(workers) or set(reports) != set(workers):
         return False
-    for report in reports.values():
+    for queue, worker in enumerate(workers):
+        report = reports[worker]
+        if not isinstance(report, str) or re.findall(r"\bifname:\s*(\S+)", report) != [worker]:
+            return False
+        queues = re.findall(r"queue_map_min:\s*(\d+)\s+queue_map_max:\s*(\d+)", report)
+        if queues != [(str(queue), str(queue))]:
+            return False
+        # Linux omits the burst line for single-packet pacing.
+        bursts = re.findall(r"^\s*burst:\s*(\S+)", report, re.MULTILINE)
+        if (bursts or ["1"]) != [str(case["burst"])]:
+            return False
         lines = re.findall(r"^\s*Flags:[ \t]*(.*)$", report, re.MULTILINE)
         if len(lines) != 1:
             return False
@@ -141,7 +181,10 @@ def pktgen_flags_match(case, reports):
                 or ("SHARED" in flags) == case.get("pktgen_unshared", False)
                 or ("NO_TIMESTAMP" in flags) != case.get("pktgen_no_timestamp", False)):
             return False
-    return True
+    try:
+        return worker_totals(reports) == (tx["sent"], tx["errors"], tx["seconds"])
+    except (RuntimeError, ValueError):
+        return False
 
 
 def assess(case, tx, rx):
@@ -166,9 +209,14 @@ def assess(case, tx, rx):
             issues.append("unexpected verbs sender mode")
         if tx.get("tagged", False) != case.get("verbs_tagged", False):
             issues.append("unexpected payload mode")
+        for field in ("seed", "hot_percent"):
+            if tx.get(field) != case.get(f"verbs_{field}"):
+                issues.append(f"unexpected sender {field}")
+        if case.get("verbs_tagged") and case.get("verbs_profile") == "udp":
+            if not tx.get("udp_worker_tags") or tx.get("frame_bytes") != frame_mix(case["size"])[0][0]:
+                issues.append("unexpected UDP tag format")
         if case.get("verbs_profile") == "mixed-sessions":
-            # Older senders always used 1,024 packets. Require an explicit
-            # response whenever the controller requests a different length.
+            # Legacy workers always used 1024 packets.
             requested = case.get("verbs_session_packets") or SESSION_PACKETS
             if tx.get("session_packets", SESSION_PACKETS) != requested:
                 issues.append("unexpected TCP session length")
@@ -178,9 +226,8 @@ def assess(case, tx, rx):
                 issues.append("unexpected TCP options profile")
             elif options != "none" and not {"syn_ipv4", "syn_ipv6"} <= tx.keys():
                 issues.append("missing SYN counts")
-    elif case.get("pktgen_unshared") or case.get("pktgen_no_timestamp"):
-        if not pktgen_flags_match(case, tx.get("reports", {})):
-            issues.append("unexpected pktgen flags")
+    elif not pktgen_workers_match(case, tx):
+        issues.append("inconsistent pktgen worker evidence")
     if tx["errors"]:
         issues.append(f"{source} errors")
     if abs(transmitted - sent) > .001 * sent:
@@ -193,8 +240,11 @@ def assess(case, tx, rx):
         issues.append("packet rate")
     if received and abs((rx["rx_bytes_phy"] / received + 20) / mean - 1) > .01:
         issues.append("mean frame size")
+    shortfalls = delivery_shortfalls(case["size"], tx, rx, controls)
+    if shortfalls:
+        issues.append("test traffic exceeds observed counters")
     summary = dict(gbps=gbps, mpps=mpps, issues=issues, host_gap=received - rx["rx_packets"],
-                   buffer_misses=rx["rx_out_of_buffer"], qualified=not issues)
+                   delivery_shortfalls=shortfalls, buffer_misses=rx["rx_out_of_buffer"], qualified=not issues)
     priority = [value for key, value in rx.items() if PRIORITY_DISCARD.fullmatch(key)]
     if priority:
         summary["priority_discards"] = sum(priority)
@@ -202,7 +252,6 @@ def assess(case, tx, rx):
 
 
 def default_cpus(allowed, queues):
-    """Use one worker per available CPU and queue, up to the calibrated 32."""
     selected = sorted(allowed)[:min(32, queues)]
     if not selected:
         raise ValueError("no eligible CPU/TX queue pairs")
@@ -236,6 +285,10 @@ def send_verbs(case):
         cmd.append(profile)
     if case.get("verbs_tagged"):
         cmd.append("--tagged")
+    if case.get("verbs_seed"):
+        cmd.extend(["--seed", str(case["verbs_seed"])])
+    if case.get("verbs_hot_percent"):
+        cmd.extend(["--hot-percent", str(case["verbs_hot_percent"])])
     if case.get("verbs_session_packets"):
         cmd.extend(["--session-packets", str(case["verbs_session_packets"])])
     if case.get("verbs_windows"):
@@ -246,9 +299,8 @@ def send_verbs(case):
     stats = ["ethtool", "-S", case["tx"]]
     before = counters(subprocess.check_output(stats, text=True))
     timeout = case["seconds"] + 20
-    if case.get("duplex"):
-        # The child inherits the SSH input stream. Only the controller can
-        # release its barrier after both machines report readiness.
+    if case.get("duplex") or case.get("synchronized"):
+        # The controller releases both workers through inherited stdin.
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
                               env={**os.environ, "DARKFLOW_TX_SYNC": "1"}) as proc:
             if proc.stdout.readline() != "ready\n":
@@ -272,8 +324,11 @@ def send_verbs(case):
     if len(counts) != directions * case["verbs_flows"] or sum(counts) != result["sent"]:
         raise ValueError("inconsistent verbs packet totals")
     result["counts_sha256"] = tuple_digest(counts)
-    if profile in STREAM_PROFILES:
+    if profile in STREAM_PROFILES or case.get("verbs_tagged"):
         payloads = result.pop("payload_bytes")
+        if profile == "udp" and any(n * (sizes[0][0] - 46) != b
+                                    for n, b in zip(counts, payloads, strict=True)):
+            raise ValueError("inconsistent UDP payload totals")
         if profile == "mixed-sessions":
             result.update(session_totals(counts, case.get("verbs_session_packets") or SESSION_PACKETS,
                                          case.get("verbs_tcp_options")))
@@ -288,6 +343,8 @@ def send_verbs(case):
 
 
 def send(case):
+    if check_isolation(case["tx"]) != case.get("tx_isolation"):
+        raise ValueError("unverified or changed sender isolation")
     if case.get("verbs_flows"):
         return send_verbs(case)
     tx = case["tx"]
@@ -322,15 +379,35 @@ def send(case):
                 counters=delta(before, after), reports=reports)
 
 
+@contextmanager
+def sender_lock(case, root=Path("/run")):
+    """pktgen controls the entire namespace. Verbs owns one interface."""
+    verbs = case.get("verbs_flows")
+    interface = case["tx"]
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", interface):
+        raise ValueError("invalid interface")
+    with ExitStack() as stack:
+        def acquire(name, mode):
+            lock = stack.enter_context((root / name).open("a"))
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+
+        acquire("rustiflow-pktgen.lock", fcntl.LOCK_SH if verbs else fcntl.LOCK_EX)
+        if verbs:
+            acquire(f"rustiflow-verbs-{interface}.lock", fcntl.LOCK_EX)
+        yield
+
+
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--cpus"]:
+    if sys.argv[1:2] == ["--check-isolation"]:
+        print(json.dumps(check_isolation(sys.argv[2])))
+    elif sys.argv[1:2] == ["--cpus"]:
         queues = len(list((NET / sys.argv[2] / "queues").glob("tx-*")))
         print(json.dumps(default_cpus(os.sched_getaffinity(0), queues)))
     elif sys.argv[1:2] == ["--send"]:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
-        with open("/run/darkflow-pktgen.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(json.dumps(send(json.loads(sys.argv[2]))))
+        case = json.loads(sys.argv[2])
+        with sender_lock(case):
+            print(json.dumps(send(case)))
     else:
         sys.exit("Use benchmark.py to run Tier 2 trials")

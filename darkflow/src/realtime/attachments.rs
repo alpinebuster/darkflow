@@ -12,7 +12,7 @@ use aya::{
 };
 use aya_log::EbpfLogger;
 use common::REALTIME_EVENT_QUEUE_COUNT;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use tokio::{io::unix::AsyncFd, task::JoinSet};
 
 use super::{
@@ -20,28 +20,44 @@ use super::{
     queue_label,
 };
 
-const EXPERIMENT_ENV: &str = "DARKFLOW_EXPERIMENT_INGRESS";
+pub(super) const EXPERIMENT_ENV: &str = "RUSTIFLOW_EXPERIMENT_INGRESS";
 
-enum Ingress {
+pub(super) enum Ingress {
     SplitTc,
     Experiment(ExperimentHook),
 }
 
-enum ExperimentHook {
+pub(super) enum ExperimentHook {
     SingleTc,
     Xdp(XdpMode),
 }
 
 impl Ingress {
-    fn select(ingress_only: bool) -> anyhow::Result<Self> {
-        let Some(value) = std::env::var_os(EXPERIMENT_ENV) else {
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::SplitTc => "tc",
+            Self::Experiment(ExperimentHook::SingleTc) => "single-tc",
+            Self::Experiment(ExperimentHook::Xdp(mode)) => match mode {
+                XdpMode::Skb => "xdp-skb",
+                XdpMode::Driver => "xdp-driver",
+                XdpMode::Default => "xdp",
+                XdpMode::Hardware => "xdp-hardware",
+            },
+        }
+    }
+
+    pub(super) fn select(
+        ingress_only: bool,
+        experiment: Option<&std::ffi::OsStr>,
+    ) -> anyhow::Result<Self> {
+        let Some(value) = experiment else {
             return Ok(Self::SplitTc);
         };
         let mode = match value.to_str() {
             Some("single-tc") => ExperimentHook::SingleTc,
             Some("xdp-driver") => ExperimentHook::Xdp(XdpMode::Driver),
             Some("xdp-skb") => ExperimentHook::Xdp(XdpMode::Skb),
-            _ => bail!("{EXPERIMENT_ENV} expects single-tc, xdp-driver, or xdp-skb"),
+            _ => bail!("{EXPERIMENT_ENV} expects verbs, single-tc, xdp-driver, or xdp-skb"),
         };
         ensure!(ingress_only, "{EXPERIMENT_ENV} requires --ingress-only");
         Ok(Self::Experiment(mode))
@@ -52,7 +68,7 @@ type Sources = Vec<(usize, String, RingBuf<MapData>)>;
 
 #[derive(Default)]
 pub(super) struct Capture {
-    // Owning the loaded objects keeps their attachments alive for this capture.
+    // Dropping an object detaches its programs.
     programs: Vec<Ebpf>,
     logger_tasks: JoinSet<()>,
     ipv4: Sources,
@@ -61,8 +77,11 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn attach(interface: &str, ingress_only: bool) -> anyhow::Result<Self> {
-        let ingress = Ingress::select(ingress_only)?;
+    pub(super) fn attach(
+        interface: &str,
+        ingress_only: bool,
+        ingress: Ingress,
+    ) -> anyhow::Result<Self> {
         let interface_name = CString::new(interface)
             .with_context(|| format!("interface name {interface:?} contains a NUL byte"))?;
         let overrides = super::ring_sizes::map_overrides(ingress_only)?;
@@ -76,21 +95,25 @@ impl Capture {
             }
             Ingress::Experiment(hook) => {
                 let mut bpf = load_object(INGRESS_EXPERIMENT_OBJECT, &overrides)?;
-                match hook {
-                    ExperimentHook::SingleTc => attach_tc(
-                        &mut bpf,
-                        &interface_name,
-                        "dual-stack",
-                        TcAttachType::Ingress,
-                    )?,
-                    ExperimentHook::Xdp(mode) => attach_xdp(&mut bpf, &interface_name, mode)?,
-                }
+                let labels = &["ingress-ipv4", "ingress-ipv6"];
+                let counters = match hook {
+                    ExperimentHook::SingleTc => {
+                        attach_tc(
+                            &mut bpf,
+                            &interface_name,
+                            "dual-stack",
+                            TcAttachType::Ingress,
+                        )?;
+                        RealtimeEbpfCounters::take_tc(&mut bpf, labels)?
+                    }
+                    ExperimentHook::Xdp(mode) => {
+                        attach_xdp(&mut bpf, &interface_name, mode)?;
+                        RealtimeEbpfCounters::take(&mut bpf, labels)?
+                    }
+                };
                 capture.ipv4 = take_sources(&mut bpf, "EVENTS_IPV4", "ingress-ipv4")?;
                 capture.ipv6 = take_sources(&mut bpf, "EVENTS_IPV6", "ingress-ipv6")?;
-                capture.counters.push(RealtimeEbpfCounters::take(
-                    &mut bpf,
-                    &["ingress-ipv4", "ingress-ipv6"],
-                )?);
+                capture.counters.push(counters);
                 capture.programs.push(bpf);
             }
         }
@@ -114,15 +137,14 @@ impl Capture {
         attach_tc(&mut ipv4, interface, "IPv4", attach_type)?;
         let mut ipv6 = load_object("darkflow-ebpf-ipv6", overrides)?;
         attach_tc(&mut ipv6, interface, "IPv6", attach_type)?;
-        // Preserve the order in which the original pipeline starts its source tasks.
         self.ipv4
             .splice(0..0, take_sources(&mut ipv4, "EVENTS_IPV4", label4)?);
         self.ipv6
             .splice(0..0, take_sources(&mut ipv6, "EVENTS_IPV6", label6)?);
         self.counters
-            .push(RealtimeEbpfCounters::take(&mut ipv4, &[label4])?);
+            .push(RealtimeEbpfCounters::take_tc(&mut ipv4, &[label4])?);
         self.counters
-            .push(RealtimeEbpfCounters::take(&mut ipv6, &[label6])?);
+            .push(RealtimeEbpfCounters::take_tc(&mut ipv6, &[label6])?);
         self.programs.extend([ipv4, ipv6]);
         Ok(())
     }
@@ -134,7 +156,7 @@ impl Capture {
         )
     }
 
-    /// Stops the producers while the rings and counter maps remain open.
+    /// Stop producers before draining rings and reading counters.
     pub(super) fn detach(&mut self) -> anyhow::Result<()> {
         let mut failure = None;
         for bpf in &mut self.programs {
@@ -161,7 +183,14 @@ impl Capture {
     }
 
     pub(super) fn log_totals(&self) -> anyhow::Result<CaptureTotals> {
-        let mut totals = CaptureTotals::default();
+        let mut totals = CaptureTotals {
+            segments: self
+                .counters
+                .iter()
+                .all(|c| c.skb_groups.is_some())
+                .then(TcSegments::default),
+            ..Default::default()
+        };
         for counters in &self.counters {
             counters.log_totals(&mut totals)?;
         }
@@ -213,12 +242,20 @@ struct RealtimeEbpfCounters {
     labels: Vec<&'static str>,
     dropped_packets: PerCpuArray<MapData, u64>,
     submitted_events: PerCpuArray<MapData, u64>,
+    skb_groups: Option<PerCpuArray<MapData, [u64; 2]>>,
+}
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct TcSegments {
+    grouped_skbs: u64,
+    extra_segments: u64,
 }
 
 #[derive(Default)]
 pub(super) struct CaptureTotals {
     pub(super) submitted: u64,
     pub(super) dropped: u64,
+    pub(super) segments: Option<TcSegments>,
 }
 
 impl RealtimeEbpfCounters {
@@ -234,7 +271,19 @@ impl RealtimeEbpfCounters {
             labels: labels.to_vec(),
             dropped_packets: take_counter("DROPPED_PACKETS")?,
             submitted_events: take_counter("SUBMITTED_EVENTS")?,
+            skb_groups: None,
         })
+    }
+
+    fn take_tc(bpf: &mut Ebpf, labels: &[&'static str]) -> anyhow::Result<Self> {
+        let mut counters = Self::take(bpf, labels)?;
+        if let Some(map) = bpf.take_map("SKB_GROUPS") {
+            counters.skb_groups =
+                Some(PerCpuArray::try_from(map).context("invalid SKB_GROUPS map")?);
+        } else {
+            warn!("TC segment counts unavailable for {labels:?}. Update the eBPF objects to detect grouped packets.");
+        }
+        Ok(counters)
     }
 
     fn log_totals(&self, totals: &mut CaptureTotals) -> anyhow::Result<()> {
@@ -248,9 +297,48 @@ impl RealtimeEbpfCounters {
             info!(
                 "eBPF counters {label}: matched_packets={matched}, submitted_events={submitted}, dropped_packets={dropped}"
             );
+            if let Some(groups) = &self.skb_groups {
+                let values = groups
+                    .get(&index, 0)
+                    .with_context(|| format!("reading TC segment counts for {label}"))?;
+                let [grouped, extra] = segment_totals(&values, matched)?;
+                if let Some(segments) = &mut totals.segments {
+                    segments.grouped_skbs = segments
+                        .grouped_skbs
+                        .checked_add(grouped)
+                        .context("group count overflow")?;
+                    segments.extra_segments = segments
+                        .extra_segments
+                        .checked_add(extra)
+                        .context("extra segment count overflow")?;
+                }
+                info!("TC segments {label} grouped_skbs={grouped} extra_segments={extra}");
+                if grouped > 0 {
+                    warn!("{label} observed {extra} extra segments in {grouped} grouped packets. Packet counts and features reflect TC events. Use a pre-aggregation capture point for wire packets.");
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn segment_totals(values: &[[u64; 2]], matched: u64) -> anyhow::Result<[u64; 2]> {
+    let mut groups = 0u64;
+    let mut extra = 0u64;
+    for &[count, segments] in values {
+        ensure!(
+            count <= segments && (count == 0) == (segments == 0),
+            "invalid TC segment counts"
+        );
+        groups = groups
+            .checked_add(count)
+            .context("TC group count overflow")?;
+        extra = extra
+            .checked_add(segments)
+            .context("TC segment count overflow")?;
+    }
+    ensure!(groups <= matched, "more TC groups than matched events");
+    Ok([groups, extra])
 }
 
 fn read_per_cpu_counter(
@@ -278,7 +366,6 @@ fn take_sources(bpf: &mut Ebpf, base_name: &str, label: &str) -> anyhow::Result<
         .collect()
 }
 
-/// Forwards `aya-log` records from the eBPF program to the userspace logger.
 fn spawn_ebpf_logger(bpf: &mut Ebpf, tasks: &mut JoinSet<()>) {
     let logger = match EbpfLogger::init(bpf) {
         Ok(logger) => logger,
@@ -287,8 +374,7 @@ fn spawn_ebpf_logger(bpf: &mut Ebpf, tasks: &mut JoinSet<()>) {
             return;
         }
     };
-    // SAFETY: the logger owns its ring buffer map file descriptor and reports
-    // that same descriptor from `as_raw_fd` until it is dropped with the `AsyncFd`.
+    // SAFETY: the logger owns the same map fd throughout its AsyncFd lifetime.
     let mut logger = match unsafe { AsyncFd::register(logger) } {
         Ok(logger) => logger,
         Err(e) => {
@@ -349,4 +435,20 @@ fn attach_tc(
     info!("Attached {family} tc classifier to {attach_label} on {interface}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_events_and_extra_segments_are_distinct() {
+        assert_eq!(segment_totals(&[[0, 0]], 42).unwrap(), [0, 0]);
+        let cpus = [[7, 11], [0, 0], [3, 5]];
+        assert_eq!(segment_totals(&cpus, 10).unwrap(), [10, 16]);
+        assert!(segment_totals(&cpus, 9).is_err());
+        assert!(segment_totals(&[[0, 1], [1, 0]], 2).is_err());
+        assert!(segment_totals(&[[2, 1]], 2).is_err());
+        assert!(segment_totals(&[[1, u64::MAX], [1, 1]], 2).is_err());
+    }
 }

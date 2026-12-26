@@ -1,4 +1,5 @@
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use anyhow::Context;
+use clap::{error::ErrorKind, ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -21,133 +22,230 @@ const fn default_expiration_check_interval() -> u64 {
 #[clap(author, version, about)]
 #[clap(group(ArgGroup::new("cli_group").multiple(true)))]
 pub struct Cli {
-    /// TOML settings in place of global CLI options
-    #[clap(long, short = 'c', conflicts_with = "cli_group")]
-    pub config_file: Option<String>,
-
-    /// The feature set to use (required if no config file is provided)
-    #[clap(
-        long,
-        short,
-        group = "cli_group",
-        required_unless_present = "config_file"
-    )]
-    pub features: Option<FlowType>,
-
-    /// The maximum time a flow is allowed to last in seconds (optional)
-    #[clap(long, default_value_t = default_active_timeout(), group = "cli_group")]
-    pub active_timeout: u64,
-
-    /// The maximum time with no packets for a flow in seconds (optional)
-    #[clap(long, default_value_t = default_idle_timeout(), group = "cli_group")]
-    pub idle_timeout: u64,
-
-    /// Export a cumulative snapshot of each open flow every N seconds after its
-    /// first packet (optional; must be at least 1 and smaller than the active timeout).
-    /// Snapshots are triggered by packets and have flow_expire_cause None
-    #[clap(long, group = "cli_group")]
-    pub early_export: Option<NonZeroU64>,
-
-    /// Interval (in seconds) for checking and expiring flows in the flowtable.
-    /// This represents how often the flowtable should be scanned to remove inactive flows.
-    #[clap(long, default_value_t = default_expiration_check_interval(), group = "cli_group")]
-    pub expiration_check_interval: u64,
-
-    /// Flow workers (optional)
-    /// (default: realtime and replay use 12, pcap uses 5, all capped at available logical CPUs)
-    #[clap(long, group = "cli_group")]
-    pub threads: Option<u8>,
-
-    /// Output method (default: parquet)
-    #[clap(long, short, group = "cli_group", default_value = "parquet")]
-    pub output: ExportMethodType,
-
-    /// Output file path (defaults to output.parquet or output.csv, without overwriting)
-    #[clap(long, group = "cli_group")]
-    pub export_path: Option<String>,
-
-    /// Enable the realtime packet graph when exporting to a file
-    #[clap(long = "packet-graph", alias = "performance-mode", group = "cli_group", action = clap::ArgAction::SetTrue)]
-    pub packet_graph: bool,
-
-    /// Include the header in CSV or console output
-    #[clap(long, action = clap::ArgAction::SetTrue, group = "cli_group")]
-    pub header: bool,
-
-    /// Whether to drop contaminant features
-    #[clap(long, action = clap::ArgAction::SetTrue, group = "cli_group")]
-    pub drop_contaminant_features: bool,
-
-    /// Subcommands (Real-time, Pcap or the replay benchmark)
+    #[clap(flatten)]
+    pub settings: Settings,
     #[clap(subcommand)]
     pub command: CliCommand,
 }
 
+#[derive(Debug, Args)]
+pub struct Settings {
+    /// Load TOML instead of global flags
+    #[clap(long, short = 'c', conflicts_with = "cli_group")]
+    config_file: Option<String>,
+
+    /// Feature set for capture or replay (required without TOML)
+    #[clap(long, short, group = "cli_group")]
+    features: Option<FlowType>,
+
+    /// Flow lifetime limit in seconds
+    #[clap(long, default_value_t = default_active_timeout(), group = "cli_group")]
+    active_timeout: u64,
+
+    /// Inactivity limit in seconds
+    #[clap(long, default_value_t = default_idle_timeout(), group = "cli_group")]
+    idle_timeout: u64,
+
+    /// Packet-triggered cumulative snapshots every N seconds (1 ≤ N < active timeout, cause None)
+    #[clap(long, group = "cli_group")]
+    early_export: Option<NonZeroU64>,
+
+    /// Seconds between expiration scans
+    #[clap(long, default_value_t = default_expiration_check_interval(), group = "cli_group")]
+    expiration_check_interval: u64,
+
+    /// Total flow workers (default 5 for pcap or 12 per live domain, capped by available CPUs)
+    #[clap(long, group = "cli_group")]
+    threads: Option<u8>,
+
+    /// Export format
+    #[clap(long, short, group = "cli_group", default_value = "parquet")]
+    output: ExportMethodType,
+
+    /// Output file or new directory for independent ports. Explicit file paths can overwrite files
+    #[clap(long, group = "cli_group")]
+    export_path: Option<String>,
+
+    /// Numbered files with a soft size limit in MiB
+    #[clap(long, group = "cli_group")]
+    rotate_mib: Option<NonZeroU64>,
+
+    /// Show a realtime packet graph during file export
+    #[clap(long = "packet-graph", alias = "performance-mode", group = "cli_group", action = clap::ArgAction::SetTrue)]
+    packet_graph: bool,
+
+    /// Add CSV or console column names
+    #[clap(long, action = clap::ArgAction::SetTrue, group = "cli_group")]
+    header: bool,
+
+    /// Omit raw identifiers from flow exports
+    #[clap(long, action = clap::ArgAction::SetTrue, group = "cli_group")]
+    drop_contaminant_features: bool,
+}
+
+impl Settings {
+    pub fn load(self) -> anyhow::Result<ConfigFile> {
+        if let Some(path) = self.config_file {
+            return ConfigFile::load(&path);
+        }
+        Ok(ConfigFile {
+            config: ExportConfig {
+                features: self.features.context("missing feature set")?,
+                active_timeout: self.active_timeout,
+                idle_timeout: self.idle_timeout,
+                early_export: self.early_export,
+                threads: self.threads,
+                expiration_check_interval: self.expiration_check_interval,
+            },
+            output: OutputConfig {
+                output: self.output,
+                export_path: self.export_path,
+                rotate_mib: self.rotate_mib,
+                header: self.header,
+                drop_contaminant_features: self.drop_contaminant_features,
+                packet_graph: self.packet_graph,
+                inputs: Vec::new(),
+            },
+        })
+    }
+}
+
+impl Cli {
+    pub fn from_args<I, S>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString> + Clone,
+    {
+        let mut command = Self::command();
+        let mut matches = command.try_get_matches_from_mut(args)?;
+        if matches.subcommand_name() == Some("inspect") {
+            if matches.contains_id("config_file") || matches.contains_id("cli_group") {
+                return Err(command.error(
+                    ErrorKind::ArgumentConflict,
+                    "inspect does not use capture settings",
+                ));
+            }
+        } else if !matches.contains_id("config_file") && !matches.contains_id("features") {
+            return Err(command.error(
+                ErrorKind::MissingRequiredArgument,
+                "specify --features or --config-file for capture and replay",
+            ));
+        }
+        Self::from_arg_matches_mut(&mut matches)
+    }
+}
+
+#[derive(Serialize, Deserialize, clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Linux traffic control (default)
+    Tc,
+    /// Divert ingress from the kernel on isolated mlx5 links
+    Verbs,
+}
+
+#[derive(Serialize, Deserialize, clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Domain {
+    /// Separate flows and output files per interface
+    Independent,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, Args)]
+pub struct RealtimeArgs {
+    /// Capture interface
+    pub interface: String,
+
+    /// Emit lifecycle events as JSON lines on stdout (requires file output)
+    #[arg(long)]
+    #[serde(skip)]
+    pub status_json: bool,
+
+    /// Check RSS ownership of each decoded packet on direct verbs
+    #[arg(long)]
+    #[serde(default)]
+    pub verify_rss: bool,
+
+    /// Additional isolated inputs (requires --backend verbs and --domain)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[arg(value_name = "MORE_INTERFACES")]
+    pub additional: Vec<String>,
+
+    /// How multiple interfaces share flow state
+    #[arg(long)]
+    pub domain: Option<Domain>,
+
+    /// Select packet acquisition
+    #[arg(long)]
+    pub backend: Option<Backend>,
+
+    /// Skip egress (implicit for --backend verbs)
+    #[arg(long)]
+    pub ingress_only: bool,
+
+    /// Join promiscuous mode during capture (requires CAP_NET_RAW)
+    #[arg(long)]
+    #[serde(default)]
+    pub promiscuous: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Subcommand, Clone, PartialEq, Eq)]
 pub enum Commands {
-    /// Real-time feature extraction
-    Realtime {
-        /// The network interface to capture packets from
-        interface: String,
-        /// Whether to capture only ingress packets
-        #[clap(long, action = clap::ArgAction::SetTrue)]
-        ingress_only: bool,
-        /// Hold the interface in promiscuous mode while capturing, for taps,
-        /// SPAN/mirror ports and backbone links (needs CAP_NET_RAW)
-        #[clap(long, action = clap::ArgAction::SetTrue)]
-        #[serde(default)]
-        promiscuous: bool,
-    },
+    /// Capture live traffic
+    Realtime(RealtimeArgs),
 
-    /// Feature extraction from a pcap file
+    /// Process a pcap or pcapng file
     Pcap {
-        /// The relative path to the pcap file
+        /// Input capture
         path: String,
     },
 }
 
-// Command-line subcommands: the capture modes plus developer benchmarks that
-// the TUI and configuration files do not offer. A plain comment, because clap
-// would use a doc comment as the program description.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// List Linux interfaces and capture capabilities without starting capture
+    Inspect {
+        /// Restrict discovery to these interfaces
+        interfaces: Vec<String>,
+        /// Print machine-readable inventory
+        #[arg(long)]
+        json: bool,
+    },
+
     #[clap(flatten)]
     Capture(Commands),
 
-    /// Benchmark the realtime userspace pipeline with synthetic eBPF events
-    /// (no capture, no root needed). Prints throughput and CPU time per packet
+    /// Measure throughput and CPU cost with synthetic events (unprivileged, no capture)
     ReplayBench(ReplayBenchArgs),
 }
 
 #[derive(Args, Debug)]
 pub struct ReplayBenchArgs {
-    /// Number of events to replay
+    /// Events to replay
     #[clap(long, default_value = "10000000")]
     pub packets: NonZeroU64,
 
-    /// Number of concurrent flows; each event picks one uniformly at random
+    /// Uniformly sampled flow count
     #[clap(long, default_value_t = 100_000, value_parser = clap::value_parser!(u32).range(1..=MAX_REPLAY_FLOWS))]
     pub flows: u32,
 
-    /// Number of event sources drained in parallel, like the per-family rings
+    /// Concurrent event sources
     #[clap(long, default_value = "8")]
     pub sources: NonZeroUsize,
 
-    /// Events drained per source before its partial batches are flushed, like
-    /// one ring wakeup
+    /// Events per source before flushing partial batches
     #[clap(long, default_value = "4096")]
     pub drain_burst: NonZeroUsize,
 
-    /// Transport payload bytes per packet
+    /// Transport payload bytes
     #[clap(long, default_value_t = 1400, value_parser = clap::value_parser!(u16).range(0..=9000))]
     pub payload_bytes: u16,
 
-    /// Packet rate used to space event timestamps; sets the virtual time seen by
-    /// timeouts, expiration checks and early export
+    /// Virtual packets/s for timestamps and expiration
     #[clap(long, default_value = "1000000")]
     pub virtual_pps: NonZeroU64,
 
-    /// Generate IPv6 events instead of IPv4
+    /// Replay IPv6 events
     #[clap(long, action = clap::ArgAction::SetTrue)]
     pub ipv6: bool,
 }
@@ -158,20 +256,32 @@ pub const MAX_REPLAY_FLOWS: i64 = 1 << 24;
 impl fmt::Display for Commands {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Commands::Realtime {
-                interface,
-                ingress_only,
-                promiscuous,
-            } => write!(
-                f,
-                "Realtime/Interface: {interface}/Ingress only: {ingress_only}/Promiscuous: {promiscuous}"
-            ),
+            Commands::Realtime(args) => {
+                let RealtimeArgs {
+                    interface,
+                    ingress_only,
+                    promiscuous,
+                    backend,
+                    additional,
+                    domain,
+                    ..
+                } = args;
+                write!(f, "Realtime/Interface: {interface}/Ingress only: {ingress_only}/Promiscuous: {promiscuous}")?;
+                if let Some(backend) = backend {
+                    write!(f, "/Backend: {backend:?}")?;
+                }
+                if let Some(domain) = domain {
+                    write!(f, "/Domain: {domain:?}/Additional: {additional:?}")?;
+                }
+                Ok(())
+            }
             Commands::Pcap { path } => write!(f, "Pcap/Path: {}", path),
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ExportConfig {
     pub features: FlowType,
     #[serde(default = "default_active_timeout")]
@@ -185,62 +295,61 @@ pub struct ExportConfig {
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     pub output: ExportMethodType,
     pub export_path: Option<String>,
+    pub rotate_mib: Option<NonZeroU64>,
     #[serde(default, alias = "performance_mode")]
     pub packet_graph: bool,
     pub header: bool,
     pub drop_contaminant_features: bool,
+    #[serde(skip)]
+    pub(crate) inputs: Vec<std::sync::Arc<same_file::Handle>>,
 }
 
 #[derive(Serialize, Deserialize, clap::ValueEnum, Clone, Debug, Default)]
 pub enum ExportMethodType {
-    /// Write a typed Apache Parquet file
+    /// Typed Apache Parquet
     #[default]
     Parquet,
 
-    /// The output will be printed to the console
+    /// Console
     Print,
 
-    /// The output will be written to a CSV file
+    /// CSV file
     Csv,
 }
 
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Serialize, Deserialize, clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowType {
-    /// A basic flow that stores the basic features of a flow.
+    /// Flow key, timing and expiration
     Basic,
 
-    /// Represents the CIC Flow, giving 100 features.
+    /// CICFlowMeter-style (100 columns)
     CIC,
 
-    /// Represents the CIDDS Flow, giving 10 features.
+    /// CIDDS-style (10 columns)
     CIDDS,
 
-    /// Represents a nfstream inspired flow, giving 71 features.
+    /// NFStream-inspired (71 columns)
     Nfstream,
 
-    /// UNSW-NB15-inspired features.
+    /// UNSW-NB15-inspired (47 columns)
     #[value(name = "unsw-nb15")]
     UnswNb15,
 
-    /// Represents the Rusti Flow, giving 203 features.
+    /// Full set (203 columns)
     Rustiflow,
 
-    /// Represents the multi-flow behavior of Tor.
-    Darkflow,
-    Lexnetflow,
-
-    /// Represents a flow that you can implement yourself.
+    /// User-defined schema
     Custom,
 }
 
 impl FlowType {
-    /// Every flow type, in the order the config TUI lists them.
-    pub const ALL: [FlowType; 9] = [
+    /// Configuration UI order
+    pub const ALL: [FlowType; 7] = [
         FlowType::Basic,
         FlowType::CIC,
         FlowType::CIDDS,
@@ -252,7 +361,7 @@ impl FlowType {
         FlowType::Custom,
     ];
 
-    /// The name accepted by `--features`, as clap's `ValueEnum` derives it.
+    /// CLI spelling for --features
     pub const fn name(self) -> &'static str {
         match self {
             FlowType::Basic => "basic",
@@ -269,10 +378,34 @@ impl FlowType {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     pub config: ExportConfig,
     #[serde(default)]
     pub output: OutputConfig,
+}
+
+impl ConfigFile {
+    pub fn load(path: &str) -> anyhow::Result<Self> {
+        let input = std::fs::File::open(path)
+            .and_then(same_file::Handle::from_file)
+            .with_context(|| format!("Cannot open configuration {path}"))?;
+        let contents = std::io::read_to_string(input.as_file())
+            .with_context(|| format!("Cannot read configuration {path}"))?;
+        let mut settings: Self =
+            toml::from_str(&contents).with_context(|| format!("Invalid configuration {path}"))?;
+        settings.output.inputs.push(input.into());
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: &str) -> anyhow::Result<()> {
+        let contents = toml::to_string_pretty(self)?;
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, contents)?;
+        Ok(())
+    }
 }
 
 impl Default for ConfigFile {
@@ -293,21 +426,22 @@ impl Default for ConfigFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliCommand, Commands, FlowType};
-    use clap::{error::ErrorKind, Parser, ValueEnum};
-    use serde::{Deserialize, Serialize};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::{Backend, Cli, CliCommand, Commands, Domain, FlowType, RealtimeArgs};
+    use clap::{error::ErrorKind, ValueEnum};
+    use serde::Deserialize;
 
     fn parse_capture_command(args: &[&str]) -> Commands {
-        let cli = Cli::try_parse_from(
-            ["darkflow", "-f", "basic", "-o", "print"]
+        let cli = Cli::from_args(
+            ["rustiflow", "-f", "basic", "-o", "print"]
                 .iter()
                 .chain(args),
         )
         .unwrap();
         match cli.command {
             CliCommand::Capture(command) => command,
-            CliCommand::ReplayBench(_) => panic!("expected a capture command"),
+            CliCommand::ReplayBench(_) | CliCommand::Inspect { .. } => {
+                panic!("expected a capture command")
+            }
         }
     }
 
@@ -315,50 +449,78 @@ mod tests {
     fn realtime_promiscuous_is_opt_in() {
         assert_eq!(
             parse_capture_command(&["realtime", "eth1"]),
-            Commands::Realtime {
+            Commands::Realtime(RealtimeArgs {
                 interface: "eth1".to_owned(),
                 ingress_only: false,
                 promiscuous: false,
-            }
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_capture_command(&["realtime", "--promiscuous", "--ingress-only", "eth1"]),
-            Commands::Realtime {
+            Commands::Realtime(RealtimeArgs {
                 interface: "eth1".to_owned(),
                 ingress_only: true,
                 promiscuous: true,
-            }
+                ..Default::default()
+            })
         );
     }
 
     #[test]
-    fn saved_realtime_command_without_promiscuous_loads_as_disabled() {
-        // confy needs a default to fall back to; `None` means the file was
-        // not read.
-        #[derive(Serialize, Deserialize, Default)]
-        struct Saved {
-            command: Option<Commands>,
-        }
-
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("darkflow-old-command-{unique}.toml"));
-        std::fs::write(
-            &path,
-            "[command.Realtime]\ninterface = \"eth1\"\ningress_only = true\n",
-        )
-        .unwrap();
-        let saved = confy::load_path::<Saved>(&path);
-        std::fs::remove_file(&path).unwrap();
-
+    fn explicit_verbs_selects_the_named_device() {
         assert_eq!(
-            saved.unwrap().command,
-            Some(Commands::Realtime {
+            parse_capture_command(&["realtime", "--backend", "verbs", "data1"]),
+            Commands::Realtime(RealtimeArgs {
+                interface: "data1".into(),
+                backend: Some(Backend::Verbs),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_declared_port_order() {
+        let expected = Commands::Realtime(RealtimeArgs {
+            interface: "p2".into(),
+            additional: vec!["p0".into(), "p1".into()],
+            backend: Some(Backend::Verbs),
+            domain: Some(Domain::Independent),
+            ..Default::default()
+        });
+        assert_eq!(
+            parse_capture_command(&[
+                "realtime",
+                "p2",
+                "--backend",
+                "verbs",
+                "--domain",
+                "independent",
+                "p0",
+                "p1"
+            ]),
+            expected
+        );
+        let value = toml::to_string(&expected).unwrap();
+        assert_eq!(toml::from_str::<Commands>(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn saved_realtime_command_without_promiscuous_loads_as_disabled() {
+        #[derive(Deserialize)]
+        struct Saved {
+            command: Commands,
+        }
+        let saved: Saved =
+            toml::from_str("[command.Realtime]\ninterface = \"eth1\"\ningress_only = true\n")
+                .unwrap();
+        assert_eq!(
+            saved.command,
+            Commands::Realtime(RealtimeArgs {
                 interface: "eth1".to_owned(),
                 ingress_only: true,
                 promiscuous: false,
+                ..Default::default()
             })
         );
     }
@@ -383,13 +545,14 @@ mod tests {
             vec!["--threads", "2"],
             vec!["-f", "basic"],
             vec!["--header"],
+            vec!["--rotate-mib", "1"],
         ] {
             let args = ["darkflow", "-c", "config.toml"]
                 .into_iter()
                 .chain(option)
                 .chain(["pcap", "file"]);
             assert_eq!(
-                Cli::try_parse_from(args).unwrap_err().kind(),
+                Cli::from_args(args).unwrap_err().kind(),
                 ErrorKind::ArgumentConflict
             );
         }
@@ -402,7 +565,7 @@ mod tests {
             vec!["darkflow", "-o", "print", "pcap", "input.pcap"],
         ] {
             assert_eq!(
-                Cli::try_parse_from(args).unwrap_err().kind(),
+                Cli::from_args(args).unwrap_err().kind(),
                 ErrorKind::MissingRequiredArgument
             );
         }
@@ -419,7 +582,31 @@ mod tests {
                 "input.pcap",
             ],
         ] {
-            assert!(Cli::try_parse_from(args).is_ok());
+            assert!(Cli::from_args(args).is_ok());
+        }
+    }
+
+    #[test]
+    fn inspect_takes_only_selection_and_display_options() {
+        let cli = Cli::from_args(["rustiflow", "inspect", "p1", "--json", "p0"]).unwrap();
+        let CliCommand::Inspect { interfaces, json } = cli.command else {
+            panic!("expected inspection")
+        };
+        assert_eq!(
+            (interfaces, json),
+            (vec!["p1".to_owned(), "p0".to_owned()], true)
+        );
+        for flag in [
+            vec!["-c", "missing"],
+            vec!["-o", "parquet"],
+            vec!["--header"],
+            vec!["-f", "basic"],
+        ] {
+            let args = ["rustiflow"].into_iter().chain(flag).chain(["inspect"]);
+            assert_eq!(
+                Cli::from_args(args).unwrap_err().kind(),
+                ErrorKind::ArgumentConflict
+            );
         }
     }
 }

@@ -4,12 +4,11 @@ version = "1.2.1"
 edition = "2021"
 publish = false
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [dependencies]
 clap = { version = "4.5.0", features = ["derive"] }
 csv = "1.3.0"
 serde = { version = "1.0.196", features = ["derive"] }
+serde_json = "1"
 common = { path = "../common" }
 zerocopy = { workspace = true, features = ["simd"] }
 anyhow = "1"
@@ -31,7 +30,8 @@ chrono = "0.4.34"
 pcap-parser = "0.17.0"
 libc = "0.2.153"
 num_cpus = "1.14"
-confy = "2.0.0"
+toml = "0.9"
+same-file = "1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap"] }
 arrow-schema = "60.2"
@@ -54,15 +54,10 @@ cc = { version = "1", optional = true }
 default = ["compact-biflow"]
 compact-flow = []
 compact-biflow = ["compact-flow"]
-# Batch ordered measurements in each compact flow while tracking TCP live.
 deferred-biflow = ["compact-biflow"]
-# Keep ordinary bidirectional updates and a staged key within two cache lines.
 dense-biflow = ["deferred-biflow"]
-# Track sparse TCP sequence coverage independently of measurement folds.
 sparse-biflow = ["dense-biflow"]
-# Track changing TCP windows and header layouts independently of timing.
 variable-biflow = ["sparse-biflow"]
-# Runtime opt-in for the separately built CUDA measurement worker.
 gpu-fold = ["deferred-biflow"]
 verbs-ingress = ["dep:cc"]
 io-uring-prefetch = ["dep:io-uring"]

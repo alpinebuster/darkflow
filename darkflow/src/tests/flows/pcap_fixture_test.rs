@@ -22,6 +22,17 @@ mod tests {
         row.split(',').count()
     }
 
+    #[tokio::test]
+    async fn closed_output_stops_offline_dispatch() {
+        let (sender, receiver) = mpsc::channel::<RustiFlow>(1);
+        drop(receiver);
+        let path = fixture_path("nmap_tcp_syn_version.pcap");
+        let error = read_pcap_file(&path, sender, 1, 3600, 120, None, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(error.root_cause().to_string(), "output writer stopped");
+    }
+
     async fn extract_fixture(name: &str) -> Vec<RustiFlow> {
         let (tx, mut rx) = mpsc::channel::<RustiFlow>(64);
 
@@ -37,15 +48,12 @@ mod tests {
         flows
     }
 
-    /// Exported CSV rows of a fixture, sorted.
     async fn exported_rows(name: &str) -> Vec<String> {
         let mut rows: Vec<String> = extract_fixture(name).await.iter().map(Flow::dump).collect();
         rows.sort();
         rows
     }
 
-    /// The fixtures from `scripts/generate_pcap_fixtures.py` re-encode the
-    /// packets of `nmap_tcp_syn_version.pcap`, so they must export its flows.
     #[tokio::test]
     async fn capture_format_variants_export_the_same_flows() {
         let expected = exported_rows("nmap_tcp_syn_version.pcap").await;
@@ -58,11 +66,26 @@ mod tests {
             "nmap_tcp_syn_version_be_binary_tsresol.pcapng",
             "nmap_tcp_syn_version_sll.pcap",
             "nmap_tcp_syn_version_vlan.pcap",
-            // Ends inside the record of one extra packet, which is dropped.
-            "nmap_tcp_syn_version_truncated.pcap",
         ] {
             assert_eq!(exported_rows(name).await, expected, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_final_packet_reports_failure_and_preserves_every_previous_flow() {
+        let expected = exported_rows("nmap_tcp_syn_version.pcap").await;
+        let (tx, mut rx) = mpsc::channel::<RustiFlow>(64);
+        let path = fixture_path("nmap_tcp_syn_version_truncated.pcap");
+        let err = read_pcap_file(&path, tx, 1, 3600, 120, None, 60)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("incomplete record at offset 3653"));
+        let mut rows = Vec::new();
+        while let Some(flow) = rx.recv().await {
+            rows.push(flow.dump());
+        }
+        rows.sort();
+        assert_eq!(rows, expected);
     }
 
     #[tokio::test]

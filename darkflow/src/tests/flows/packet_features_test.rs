@@ -168,7 +168,10 @@ mod tests {
         assert_eq!(features.protocol, ip_protocol::TCP);
         assert_eq!(features.source_port, 12345);
         assert_eq!(features.destination_port, 443);
-        assert_eq!(features.ip_flags, 2, "IPv6 without a Fragment header sets the no-fragment bit");
+        assert_eq!(
+            features.ip_flags, 2,
+            "IPv6 without a Fragment header sets the no-fragment bit"
+        );
     }
 
     #[test]
@@ -207,7 +210,10 @@ mod tests {
         assert_eq!(features.protocol, ip_protocol::UDP);
         assert_eq!(features.source_port, 5353);
         assert_eq!(features.destination_port, 53);
-        assert_eq!(features.ip_flags, 1, "IPv6 Fragment header carries the MF bit");
+        assert_eq!(
+            features.ip_flags, 1,
+            "IPv6 Fragment header carries the MF bit"
+        );
     }
 
     #[test]

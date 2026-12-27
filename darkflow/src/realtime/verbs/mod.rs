@@ -186,8 +186,8 @@ async fn run_queues<T: Flow>(
 ) -> Result<u64> {
     let stopping = super::stop_signals()?;
     let threads = queues.len();
-    let latency = env_var("DARKFLOW_REALTIME_STATS")?
-        .map(|_| Arc::new(CaptureLatency::new(threads, 0)));
+    let latency =
+        env_var("DARKFLOW_REALTIME_STATS")?.map(|_| Arc::new(CaptureLatency::new(threads, 0)));
     let (stop, running) = watch::channel(Shutdown::Running);
     let mut tasks = JoinSet::new();
     let (ready, mut started) = tokio::sync::mpsc::channel(threads);

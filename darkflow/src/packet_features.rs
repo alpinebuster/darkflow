@@ -21,7 +21,6 @@ pub const URG_FLAG: u8 = 0b00100000;
 pub const ECE_FLAG: u8 = 0b01000000;
 pub const CWR_FLAG: u8 = 0b10000000;
 
-
 impl Default for PacketFeatures {
     fn default() -> Self {
         PacketFeatures {

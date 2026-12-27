@@ -27,6 +27,7 @@ mod sequence_fields;
 mod tests;
 mod tui;
 
+use crate::capture_reader::CaptureReader;
 use crate::flows::cic_flow::CicFlow;
 #[cfg(feature = "gpu-fold")]
 use crate::flows::features::biflow::gpu;
@@ -34,7 +35,6 @@ use crate::flows::features::biflow::gpu;
 use crate::flows::rusti_flow::compact::CompactFlow as SelectedRustiFlow;
 #[cfg(not(feature = "compact-flow"))]
 use crate::flows::rusti_flow::RustiFlow;
-use crate::capture_reader::CaptureReader;
 use crate::realtime::{handle_realtime, replay_bench};
 use args::{
     Cli, CliCommand, Commands, ConfigFile, ExportConfig, FlowType, OutputConfig, ReplayBenchArgs,

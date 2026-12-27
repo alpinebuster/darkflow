@@ -9,9 +9,7 @@ use std::fs::File;
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
 use pcap_parser::traits::PcapReaderIterator;
-use pcap_parser::{
-    create_reader, Block, OptionCode, PcapBlockOwned, PcapError, PcapNGOption,
-};
+use pcap_parser::{create_reader, Block, OptionCode, PcapBlockOwned, PcapError, PcapNGOption};
 
 #[cfg(all(
     feature = "io-uring-prefetch",
@@ -146,49 +144,35 @@ impl CaptureReader {
     /// consumed window is safe to drop because `cursor` advances per record.
     pub(crate) fn next_window(
         &mut self,
-    ) -> anyhow::Result<
-        Option<impl Iterator<Item = anyhow::Result<CapturedPacket<'_>>> + '_>,
-    > {
+    ) -> anyhow::Result<Option<impl Iterator<Item = anyhow::Result<CapturedPacket<'_>>> + '_>> {
         loop {
             self.blocks
                 .consume_noshift(std::mem::take(&mut self.cursor));
             let offset = self.blocks.consumed();
             let buffer_start = self.blocks.data().as_ptr() as usize;
 
-            let (timestamp_us, timestamp_ns, linktype, wirelen, frame) =
-                match self.blocks.next() {
-                    Ok((len, block)) => {
-                        self.cursor = len;
-                        let Some(packet) = self.format.packet(block, offset)? else {
-                            continue;
-                        };
-                        let start = (packet.data.as_ptr() as usize)
-                            .checked_sub(buffer_start)
-                            .expect("packet data lies in the read buffer");
-                        let frame = start..start + packet.data.len();
-                        (
-                            packet.timestamp_us,
-                            packet.timestamp_ns,
-                            packet.linktype,
-                            packet.wirelen,
-                            frame,
-                        )
-                    }
-                    Err(PcapError::Eof) => return Ok(None),
-                    Err(PcapError::Incomplete(_)) => match self.blocks.refill() {
-                        Ok(()) => continue,
-                        Err(PcapError::Eof | PcapError::UnexpectedEof) => {
-                            self.format
-                                .check_truncated_record(self.blocks.data(), offset)?;
-                            if self.allow_truncated_tail {
-                                self.truncated_tail_offset = Some(offset);
-                                return Ok(None);
-                            }
-                            bail!("incomplete record at offset {offset}");
-                        }
-                        Err(error) => bail!("read failed at offset {offset}: {error}"),
-                    },
-                    Err(PcapError::UnexpectedEof) => {
+            let (timestamp_us, timestamp_ns, linktype, wirelen, frame) = match self.blocks.next() {
+                Ok((len, block)) => {
+                    self.cursor = len;
+                    let Some(packet) = self.format.packet(block, offset)? else {
+                        continue;
+                    };
+                    let start = (packet.data.as_ptr() as usize)
+                        .checked_sub(buffer_start)
+                        .expect("packet data lies in the read buffer");
+                    let frame = start..start + packet.data.len();
+                    (
+                        packet.timestamp_us,
+                        packet.timestamp_ns,
+                        packet.linktype,
+                        packet.wirelen,
+                        frame,
+                    )
+                }
+                Err(PcapError::Eof) => return Ok(None),
+                Err(PcapError::Incomplete(_)) => match self.blocks.refill() {
+                    Ok(()) => continue,
+                    Err(PcapError::Eof | PcapError::UnexpectedEof) => {
                         self.format
                             .check_truncated_record(self.blocks.data(), offset)?;
                         if self.allow_truncated_tail {
@@ -197,13 +181,24 @@ impl CaptureReader {
                         }
                         bail!("incomplete record at offset {offset}");
                     }
-                    Err(PcapError::BufferTooSmall) => {
-                        bail!(
-                            "corrupt record at offset {offset}: longer than {READ_BUFFER_BYTES} bytes"
-                        )
+                    Err(error) => bail!("read failed at offset {offset}: {error}"),
+                },
+                Err(PcapError::UnexpectedEof) => {
+                    self.format
+                        .check_truncated_record(self.blocks.data(), offset)?;
+                    if self.allow_truncated_tail {
+                        self.truncated_tail_offset = Some(offset);
+                        return Ok(None);
                     }
-                    Err(error) => bail!("corrupt record at offset {offset}: {error}"),
-                };
+                    bail!("incomplete record at offset {offset}");
+                }
+                Err(PcapError::BufferTooSmall) => {
+                    bail!(
+                        "corrupt record at offset {offset}: longer than {READ_BUFFER_BYTES} bytes"
+                    )
+                }
+                Err(error) => bail!("corrupt record at offset {offset}: {error}"),
+            };
 
             let buffer = self.blocks.data();
             assert_eq!(buffer.as_ptr() as usize, buffer_start);
@@ -268,8 +263,7 @@ fn legacy_packet(
         record.ts_usec
     };
     Ok(CapturedPacket {
-        timestamp_us: i64::from(record.ts_sec) * 1_000_000
-            + i64::from(timestamp_us_fraction),
+        timestamp_us: i64::from(record.ts_sec) * 1_000_000 + i64::from(timestamp_us_fraction),
         timestamp_ns: i128::from(record.ts_sec) * 1_000_000_000
             + i128::from(record.ts_usec) * if nanosecond { 1 } else { 1_000 },
         linktype,
@@ -494,10 +488,9 @@ impl PcapNgInterface {
 
     fn timestamp_ns(&self, units: u64) -> i128 {
         let scale = u128::from(self.units_per_second);
-        let seconds = i128::from(units / self.units_per_second)
-            + i128::from(self.offset_seconds);
-        let fraction_ns = (u128::from(units % self.units_per_second) * 1_000_000_000
-            / scale) as i128;
+        let seconds = i128::from(units / self.units_per_second) + i128::from(self.offset_seconds);
+        let fraction_ns =
+            (u128::from(units % self.units_per_second) * 1_000_000_000 / scale) as i128;
         seconds * 1_000_000_000 + fraction_ns
     }
 }

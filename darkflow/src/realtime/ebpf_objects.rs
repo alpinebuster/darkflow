@@ -94,7 +94,6 @@ fn ebpf_search_dirs(
     installed.into_iter().chain([development]).collect()
 }
 
-
 fn configured_ebpf_dir() -> Option<std::ffi::OsString> {
     std::env::var_os(EBPF_DIR_ENV)
 }

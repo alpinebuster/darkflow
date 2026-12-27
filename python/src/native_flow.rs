@@ -67,13 +67,11 @@ fn decode_native(packet: &CapturedPacket<'_>, include_udp: bool) -> Result<Optio
         PacketFeatures::from_ipv6_packet(ip, packet.timestamp_us, false)
     };
     let Some(features) = features else { return Ok(None); };
-    // Keep the CLI/RustiFlow protocol coverage: TCP, UDP (configurable), and
-    // ICMPv4/ICMPv6. The old binding silently discarded ICMP even though the
-    // shared PacketFeatures and FlowTable both support it.
+    // Tor flow classification is TCP-only by default. The legacy opt-in
+    // keeps the previous TCP/UDP/ICMPv4/ICMPv6 set for non-Tor experiments.
     if features.protocol != ip_protocol::TCP
-        && !(include_udp && features.protocol == ip_protocol::UDP)
-        && features.protocol != ip_protocol::ICMP
-        && features.protocol != ip_protocol::ICMPV6
+        && !(include_udp && matches!(features.protocol,
+            ip_protocol::UDP | ip_protocol::ICMP | ip_protocol::ICMPV6))
     {
         return Ok(None);
     }
@@ -206,7 +204,7 @@ fn py_error(error: anyhow::Error) -> PyErr { PyRuntimeError::new_err(format!("{e
 #[pymethods]
 impl FlowReader {
     #[new]
-    #[pyo3(signature = (path, active_timeout=3600, idle_timeout=120, expiration_check_interval=60, include_udp=true, packet_limit=None))]
+    #[pyo3(signature = (path, active_timeout=120, idle_timeout=30, expiration_check_interval=5, include_udp=false, packet_limit=None))]
     fn new(path: &str, active_timeout: u64, idle_timeout: u64, expiration_check_interval: u64,
         include_udp: bool, packet_limit: Option<usize>) -> PyResult<Self> {
         if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {

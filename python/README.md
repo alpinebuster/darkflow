@@ -47,15 +47,15 @@ The packet-level API preserves HyperTor-compatible filtering and does not
 impose the DarkFlow CLI's flow expiration policy.
 
 
-## Native flow-level API (FLOW_API_VERSION=3)
+## Native flow-level API (FLOW_API_VERSION=4)
 
 ```python
 import numpy as np
 import darkflow_native as df
 
-reader = df.FlowReader("capture.pcap", active_timeout=3600,
-                       idle_timeout=120, expiration_check_interval=60,
-                       include_udp=True, packet_limit=None)
+reader = df.FlowReader("capture.pcap", active_timeout=120,
+                       idle_timeout=30, expiration_check_interval=5,
+                       include_udp=False, packet_limit=None)
 done = False
 while not done:
     flows, stats, done = reader.read_batch(1024)
@@ -75,16 +75,17 @@ and one thread, not the CLI's parallel sharded export ordering.
 
 * `fid`: zero-based capture record ordinal of the first arriving accepted
   packet. Stable across runs, independent of hash-map iteration/export order.
-* `proto`: TCP (6), UDP (17), ICMPv4 (1), or ICMPv6 (58). This matches the
-  protocol coverage of RustiFlow's shared `PacketFeatures` and `FlowTable`.
-  `include_udp=False` removes UDP; ICMPv4/v6 remain enabled.
+* `proto`: TCP (6) by default. `include_udp=True` opts into the legacy UDP
+  (17), ICMPv4 (1), and ICMPv6 (58) flow set as well. Tor/LEXNet should leave
+  it false because the dataset's Tor traffic is TCP.
 * `full_n`: entire flow packet count, even after the sequence prefix cap.
 * `first_us`, `last_us`: min/max packet timestamps at native microsecond precision.
 * `cause`: native `FlowExpireCause::as_str()`.
 * `data`: feature-major contiguous little-endian float64 bytes, shape `(15, n)`.
   By default `n=full_n`; `packet_limit=k` retains `min(k, full_n)` only, but
-  does not shorten flow lifetime or statistics. Signed/regressing native
-  relative timestamps are not changed by the binding.
+  does not shorten flow lifetime or statistics. Sequence rows preserve capture
+  order and use the same microsecond `saturating_sub` timestamp as Rust's
+  `PacketSequence` (a timestamp regression produces elapsed time zero).
 * `headers`: `n` bytes, conservative IPv4 IP+TCP header sizes (zero if unsafe).
 * `ordinals`: little-endian uint64 capture record ordinals, retaining at least
   the first five packets or the feature prefix, whichever is larger.
@@ -96,8 +97,10 @@ and one thread, not the CLI's parallel sharded export ordering.
   `done` indicates EOF **and** all exported flows drained.
   An empty batch with `done=False` means reading is still in progress.
 
-Timeouts apply to TCP, UDP, ICMPv4 and ICMPv6 and use the CLI's strict whole-second `>`
-rule (e.g. idle=5 expires at 6 seconds); zero is not a disabled timeout. A
+Timeouts use the same `FlowTable` strict whole-second `>` rule in both the
+native and Scapy fallback paths (e.g. idle=30 expires at 31 seconds); zero is
+not a disabled timeout. The Python `FlowReader` defaults to active=120,
+idle=30, and sweep interval=5 seconds. A
 new SYN does not split a live tuple. After expiry, TCP reset, or acknowledged
 FINs, the next packet of that tuple can create a new flow without a SYN.
 This ABI uses the capture timestamps directly and does not provide a
@@ -117,6 +120,5 @@ returns `(ordinal, time_ns, linktype, wirelen, frame_bytes)` for strictly
 increasing capture ordinals across calls (max 8192 per call). It does not
 repartition flows. Frame membership comes from the recorded native ordinals.
 
-Rebuild the binding after changing shared Rust sources. `API_VERSION=2`
-identifies the packet-level API with ICMP support; `FLOW_API_VERSION=3` gates
-the full-protocol flow API independently.
+Rebuild the binding after changing shared Rust sources. `API_VERSION=2` identifies the packet-level API; `FLOW_API_VERSION=4` gates
+the TCP-only-by-default native flow API independently.

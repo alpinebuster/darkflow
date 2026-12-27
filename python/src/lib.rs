@@ -29,7 +29,7 @@ use sequence_fields::{sequence_row, FEATURE_NAMES};
 use std::sync::Mutex;
 
 const API_VERSION: u32 = 2;
-const FLOW_API_VERSION: u32 = 3;
+const FLOW_API_VERSION: u32 = 4;
 const MAX_BATCH: usize = 8192;
 const MAX_NATIVE_BYTES: usize = 8 * 1024 * 1024;
 

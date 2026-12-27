@@ -170,6 +170,11 @@ where
         Ok(())
     }
 
+    /// Number of live flow entries (excludes completed flows in the output queue).
+    pub fn len(&self) -> usize {
+        self.flow_map.len()
+    }
+
     pub async fn process_packet(&mut self, packet: &PacketFeatures) {
         self.check_and_export_expired_flows(packet.timestamp_us)
             .await;

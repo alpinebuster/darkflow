@@ -28,7 +28,8 @@ use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyByte
 use sequence_fields::{sequence_row, FEATURE_NAMES};
 use std::sync::Mutex;
 
-const API_VERSION: u32 = 1;
+const API_VERSION: u32 = 2;
+const FLOW_API_VERSION: u32 = 3;
 const MAX_BATCH: usize = 8192;
 const MAX_NATIVE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -113,6 +114,8 @@ fn decode(captured: CapturedPacket<'_>, cic: bool, include_udp: bool, with_nativ
     };
     if packet.protocol != ip_protocol::TCP
         && !(include_udp && packet.protocol == ip_protocol::UDP)
+        && packet.protocol != ip_protocol::ICMP
+        && packet.protocol != ip_protocol::ICMPV6
     {
         return Ok((time_ns, None, None));
     }
@@ -226,7 +229,7 @@ fn darkflow_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("API_VERSION", API_VERSION)?;
     m.add("FEATURE_NAMES", FEATURE_NAMES.to_vec())?;
     m.add_class::<PcapReader>()?;
-    m.add("FLOW_API_VERSION", 2)?;
+    m.add("FLOW_API_VERSION", FLOW_API_VERSION)?;
     m.add_class::<native_flow::FlowReader>()?;
     m.add_class::<native_flow::FrameReader>()?;
     Ok(())

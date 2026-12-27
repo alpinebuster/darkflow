@@ -67,7 +67,14 @@ fn decode_native(packet: &CapturedPacket<'_>, include_udp: bool) -> Result<Optio
         PacketFeatures::from_ipv6_packet(ip, packet.timestamp_us, false)
     };
     let Some(features) = features else { return Ok(None); };
-    if features.protocol != ip_protocol::TCP && !(include_udp && features.protocol == ip_protocol::UDP) {
+    // Keep the CLI/RustiFlow protocol coverage: TCP, UDP (configurable), and
+    // ICMPv4/ICMPv6. The old binding silently discarded ICMP even though the
+    // shared PacketFeatures and FlowTable both support it.
+    if features.protocol != ip_protocol::TCP
+        && !(include_udp && features.protocol == ip_protocol::UDP)
+        && features.protocol != ip_protocol::ICMP
+        && features.protocol != ip_protocol::ICMPV6
+    {
         return Ok(None);
     }
     // Same conservative merge metadata as the packet-level binding. Not a
@@ -86,9 +93,34 @@ fn decode_native(packet: &CapturedPacket<'_>, include_udp: bool) -> Result<Optio
 // nanosecond precision. Flow features/durations use native CLI microseconds.
 type Stats = (u64, u64, Option<i64>, Option<i64>, u64, u64);
 #[derive(Default)]
-struct CaptureStats { count: u64, accepted: u64, first: Option<i64>, last: Option<i64>,
-    previous: Option<i64>, regressions: u64, max_backward: u64 }
+struct CaptureStats {
+    count: u64,
+    accepted: u64,
+    tcp: u64,
+    udp: u64,
+    icmp: u64,
+    icmpv6: u64,
+    first: Option<i64>,
+    last: Option<i64>,
+    previous: Option<i64>,
+    regressions: u64,
+    max_backward: u64,
+}
 impl CaptureStats {
+    fn observe_protocol(&mut self, protocol: u8) {
+        match protocol {
+            ip_protocol::TCP => self.tcp += 1,
+            ip_protocol::UDP => self.udp += 1,
+            ip_protocol::ICMP => self.icmp += 1,
+            ip_protocol::ICMPV6 => self.icmpv6 += 1,
+            _ => {}
+        }
+    }
+
+    fn protocol_counts(&self) -> (u64, u64, u64, u64) {
+        (self.tcp, self.udp, self.icmp, self.icmpv6)
+    }
+
     fn observe(&mut self, ns: i64) -> u64 {
         let ordinal = self.count;
         self.count += 1;
@@ -146,6 +178,7 @@ impl FlowState {
                 }
                 if let Some((features, header)) = decode_native(&captured, self.include_udp)? {
                     self.stats.accepted += 1;
+                    self.stats.observe_protocol(features.protocol);
                     PACKET_CONTEXT.with(|c| c.set(Some(PacketContext { ordinal, header, limit: self.packet_limit })));
                     self.table.process_packet_without_expiration_scan(&features).await;
                     PACKET_CONTEXT.with(|c| c.set(None));
@@ -198,6 +231,22 @@ impl FlowReader {
         let state = self.state.lock()
             .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
         Ok(state.reader.truncated_tail_offset())
+    }
+
+    /// Accepted packet counts in (TCP, UDP, ICMPv4, ICMPv6) order.
+    #[getter]
+    fn protocol_packet_counts(&self) -> PyResult<(u64, u64, u64, u64)> {
+        let state = self.state.lock()
+            .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
+        Ok(state.stats.protocol_counts())
+    }
+
+    /// (active FlowTable entries, completed flows waiting for Python).
+    #[getter]
+    fn pending_flow_counts(&self) -> PyResult<(usize, usize)> {
+        let state = self.state.lock()
+            .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
+        Ok((state.table.len(), state.receiver.len()))
     }
 
     /// Return (flows, cumulative capture statistics, done). An empty batch is

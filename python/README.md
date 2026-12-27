@@ -33,9 +33,9 @@ while batch := reader.read_batch(4096):
         # partition policy supplies direction and cumulative relative time.
 ```
 
-`FEATURE_NAMES` specifies the exact row order; `API_VERSION = 1` is the bridge
+`FEATURE_NAMES` specifies the exact row order; `API_VERSION = 2` is the bridge
 contract. `time_ns` is the capture epoch timestamp in integer nanoseconds.
-`decoded=None` means filtered/unsupported transport packet; it still contributes
+`decoded=None` means filtered/unsupported IP protocol; it still contributes
 to capture statistics. `with_native=True` returns `(linktype, wirelen, bytes)`
 for accepted packets, otherwise `native=None`. The TCP/IP header length is zero
 when unknown or not safe to merge. A zero batch means EOF. A read error raises
@@ -47,7 +47,7 @@ The packet-level API preserves HyperTor-compatible filtering and does not
 impose the DarkFlow CLI's flow expiration policy.
 
 
-## Native flow-level API (FLOW_API_VERSION=2)
+## Native flow-level API (FLOW_API_VERSION=3)
 
 ```python
 import numpy as np
@@ -75,8 +75,9 @@ and one thread, not the CLI's parallel sharded export ordering.
 
 * `fid`: zero-based capture record ordinal of the first arriving accepted
   packet. Stable across runs, independent of hash-map iteration/export order.
-* `proto`: TCP (6) or UDP (17). The Hypertor transport contract excludes ICMP
-  even though the CLI can export it. `include_udp=False` removes UDP.
+* `proto`: TCP (6), UDP (17), ICMPv4 (1), or ICMPv6 (58). This matches the
+  protocol coverage of RustiFlow's shared `PacketFeatures` and `FlowTable`.
+  `include_udp=False` removes UDP; ICMPv4/v6 remain enabled.
 * `full_n`: entire flow packet count, even after the sequence prefix cap.
 * `first_us`, `last_us`: min/max packet timestamps at native microsecond precision.
 * `cause`: native `FlowExpireCause::as_str()`.
@@ -89,10 +90,13 @@ and one thread, not the CLI's parallel sharded export ordering.
   the first five packets or the feature prefix, whichever is larger.
 * `stats`: `(packet_count, accepted_packet_count, first_ns, last_ns,
   timestamp_regressions, max_backward_ns)` over the capture; first/last may be
-  None if empty. `done` indicates EOF **and** all exported flows drained.
+  None if empty. `reader.protocol_packet_counts` returns `(tcp, udp, icmp,
+  icmpv6)` accepted-packet counts, and `reader.pending_flow_counts` returns
+  `(active_flow_table_entries, completed_flows_waiting_for_python)`.
+  `done` indicates EOF **and** all exported flows drained.
   An empty batch with `done=False` means reading is still in progress.
 
-Timeouts apply to TCP and UDP and use the CLI's strict whole-second `>`
+Timeouts apply to TCP, UDP, ICMPv4 and ICMPv6 and use the CLI's strict whole-second `>`
 rule (e.g. idle=5 expires at 6 seconds); zero is not a disabled timeout. A
 new SYN does not split a live tuple. After expiry, TCP reset, or acknowledged
 FINs, the next packet of that tuple can create a new flow without a SYN.
@@ -104,8 +108,7 @@ incomplete final record after the existing record checks, then exports all
 remaining flows. After `done=True`, `reader.truncated_tail_offset` is the byte
 offset of that discarded record, or `None` for a normal EOF. The statistics
 and ordinals count complete records only. Other parsing errors still raise
-`RuntimeError`; PcapReader and FrameReader keep strict EOF handling. Compare TCP/UDP-only ordinary captures with the same
-parameters for sequence parity; output ordering and unusual encapsulations
+`RuntimeError`; PcapReader and FrameReader keep strict EOF handling. Compare ordinary captures with the same protocol and timeout settings for sequence parity; output ordering and unusual encapsulations
 may differ. Expiration sweeps may queue multiple finalized flows; the batch
 limit bounds Python output, not the number of simultaneously live flows.
 
@@ -114,6 +117,6 @@ returns `(ordinal, time_ns, linktype, wirelen, frame_bytes)` for strictly
 increasing capture ordinals across calls (max 8192 per call). It does not
 repartition flows. Frame membership comes from the recorded native ordinals.
 
-Rebuild the binding after changing shared Rust sources. `API_VERSION=1` and
-`PcapReader` remain compatible with the existing packet-level integration;
-`FLOW_API_VERSION=2` gates the new API independently.
+Rebuild the binding after changing shared Rust sources. `API_VERSION=2`
+identifies the packet-level API with ICMP support; `FLOW_API_VERSION=3` gates
+the full-protocol flow API independently.

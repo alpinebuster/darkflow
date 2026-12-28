@@ -72,9 +72,9 @@ fn decode_native(
     else {
         return Ok(None);
     };
-    // The dataset policy is TCP-only by default. The opt-in protocol set is
-    // identical for every caller; flow direction, keying, timeout and teardown
-    // remain owned by the shared RustiFlow FlowTable/BasicFlow implementation.
+    // By default, admit the same TCP/UDP/ICMP protocol set as the CLI.
+    // include_udp=false narrows this to TCP only; flow direction, keying,
+    // timeout and teardown remain owned by the shared FlowTable/BasicFlow.
     if features.protocol != ip_protocol::TCP
         && !(include_udp
             && matches!(
@@ -145,43 +145,94 @@ struct FlowState {
     last_timestamp: Option<i64>,
     eof: bool,
     failed: bool,
+    /// Capture read/decoding error, exposed after the valid prefix is drained.
+    read_error: Option<String>,
 }
 
 impl FlowState {
+    async fn finish_capture(&mut self) {
+        if let Some(timestamp_us) = self.last_timestamp {
+            // Match the offline CLI: expire, then export every remaining flow
+            // from the valid prefix before surfacing a capture read error.
+            self.table.export_expired_flows(timestamp_us).await;
+            self.table.export_all_flows(timestamp_us).await;
+        }
+        self.eof = true;
+    }
+
     async fn step(&mut self, limit: usize) -> Result<(Vec<NativeFlow>, Stats, bool)> {
         ensure!(!self.failed, "flow reader failed; reopen capture");
         // Bound work between Python progress updates, even if no flow expires.
         let mut budget = MAX_BATCH;
         while !self.eof && self.receiver.len() < limit && budget > 0 {
-            let Some(window) = self.reader.next_window()? else {
-                if let Some(ts) = self.last_timestamp {
-                    // Exactly the offline CLI's final sweep and shutdown.
-                    self.table.export_expired_flows(ts).await;
-                    self.table.export_all_flows(ts).await;
+            let mut capture_error = None;
+            let mut reached_eof = false;
+
+            match self.reader.next_window() {
+                Ok(Some(window)) => {
+                    for captured in window.take(budget) {
+                        let captured = match captured {
+                            Ok(packet) => packet,
+                            Err(error) => {
+                                capture_error = Some(format!("{error:#}"));
+                                break;
+                            }
+                        };
+                        budget -= 1;
+
+                        let ordinal = match timestamp_ns(&captured) {
+                            Ok(timestamp_ns) => self.stats.observe(timestamp_ns),
+                            Err(error) => {
+                                capture_error = Some(format!("{error:#}"));
+                                break;
+                            }
+                        };
+                        let ts = captured.timestamp_us;
+                        self.last_timestamp = Some(ts);
+
+                        // Sweep on the capture clock, including nontransport packets,
+                        // before decoding, just like CLI pcap::dispatch_packets.
+                        if self.next_check.is_none_or(|next| ts >= next) {
+                            self.table.export_expired_flows(ts).await;
+                            self.next_check = Some(ts.saturating_add(self.interval_us));
+                        }
+
+                        let decoded = match decode_native(&captured, self.include_udp) {
+                            Ok(decoded) => decoded,
+                            Err(error) => {
+                                capture_error = Some(format!("{error:#}"));
+                                break;
+                            }
+                        };
+                        if let Some((features, header)) = decoded {
+                            self.stats.accepted += 1;
+                            self.stats.observe_protocol(features.protocol);
+                            PACKET_CONTEXT.with(|c| c.set(Some(PacketContext {
+                                ordinal,
+                                header,
+                                limit: self.packet_limit,
+                            })));
+                            self.table
+                                .process_packet_without_expiration_scan(&features)
+                                .await;
+                            PACKET_CONTEXT.with(|c| c.set(None));
+                        }
+                        if self.receiver.len() >= limit {
+                            break;
+                        }
+                    }
                 }
-                self.eof = true;
+                Ok(None) => reached_eof = true,
+                Err(error) => capture_error = Some(format!("{error:#}")),
+            }
+
+            // Drop the borrowed capture window before mutably finalizing the
+            // rest of FlowState. This also preserves all flows from a valid
+            // prefix when the final PCAP record is truncated/corrupt.
+            if reached_eof || capture_error.is_some() {
+                self.read_error = capture_error;
+                self.finish_capture().await;
                 break;
-            };
-            for captured in window.take(budget) {
-                let captured = captured?;
-                budget -= 1;
-                let ordinal = self.stats.observe(timestamp_ns(&captured)?);
-                let ts = captured.timestamp_us;
-                self.last_timestamp = Some(ts);
-                // Sweep on the capture clock, including nontransport packets,
-                // before decoding, just like CLI pcap::dispatch_packets.
-                if self.next_check.is_none_or(|next| ts >= next) {
-                    self.table.export_expired_flows(ts).await;
-                    self.next_check = Some(ts.saturating_add(self.interval_us));
-                }
-                if let Some((features, header)) = decode_native(&captured, self.include_udp)? {
-                    self.stats.accepted += 1;
-                    self.stats.observe_protocol(features.protocol);
-                    PACKET_CONTEXT.with(|c| c.set(Some(PacketContext { ordinal, header, limit: self.packet_limit })));
-                    self.table.process_packet_without_expiration_scan(&features).await;
-                    PACKET_CONTEXT.with(|c| c.set(None));
-                }
-                if self.receiver.len() >= limit { break; }
             }
         }
         let mut flows = Vec::with_capacity(limit.min(self.receiver.len()));
@@ -224,9 +275,8 @@ impl FlowReader {
         if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
             return Err(PyValueError::new_err("positive packet_limit and representable positive expiration_check_interval required"));
         }
-        // Use the same capture/timestamp policy as the CLI. Strict pcapng
-        // parsing and Python-only truncated-tail recovery can change the
-        // record stream and therefore Flow IDs and sequence features.
+        // Use the same capture/timestamp policy as the CLI. Read errors are
+        // retained on FlowReader after all flows from the valid prefix drain.
         let reader = CaptureReader::open(path).map_err(py_error)?.0;
         let (sender, receiver) = mpsc::unbounded_channel();
         let table = FlowTable::new(active_timeout, idle_timeout, None, sender, expiration_check_interval);
@@ -234,16 +284,25 @@ impl FlowReader {
         Ok(Self { runtime, state: Mutex::new(FlowState { reader, table, receiver,
             stats: CaptureStats::default(), include_udp, packet_limit: packet_limit.unwrap_or(usize::MAX),
             interval_us: (expiration_check_interval * 1_000_000) as i64, next_check: None,
-            last_timestamp: None, eof: false, failed: false }) })
+            last_timestamp: None, eof: false, failed: false, read_error: None }) })
     }
 
-    /// Byte offset of the discarded incomplete final record, if encountered.
-    /// Query after done=true. Other capture errors still raise RuntimeError.
+    /// Byte offset of a parser-classified incomplete final record, if encountered.
+    /// Query after done=true; `read_error` contains the corresponding error.
     #[getter]
     fn truncated_tail_offset(&self) -> PyResult<Option<usize>> {
         let state = self.state.lock()
             .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
         Ok(state.reader.truncated_tail_offset())
+    }
+
+    /// Capture read error, if any. Valid-prefix flows are returned before this
+    /// becomes relevant; inspect it after `done` is true.
+    #[getter]
+    fn read_error(&self) -> PyResult<Option<String>> {
+        let state = self.state.lock()
+            .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
+        Ok(state.read_error.clone())
     }
 
     /// Accepted packet counts in (TCP, UDP, ICMPv4, ICMPv6) order.
@@ -263,7 +322,9 @@ impl FlowReader {
     }
 
     /// Return (flows, cumulative capture statistics, done). An empty batch is
-    /// not EOF unless done=true. Each flow has a stable first-record ordinal ID.
+    /// not EOF unless done=true. `read_error` distinguishes a read failure
+    /// after the valid prefix has been drained from a clean EOF.
+    /// Each flow has a stable first-record ordinal ID.
     #[pyo3(signature = (limit=1024))]
     fn read_batch(&self, py: Python<'_>, limit: usize) -> PyResult<(Vec<PyFlow>, Stats, bool)> {
         if !(1..=MAX_BATCH).contains(&limit) { return Err(PyValueError::new_err("limit must be in 1..=8192")); }
@@ -367,5 +428,83 @@ impl FrameReader {
             match state.read_selected(&indices) { Ok(frames) => Ok(frames), Err(err) => { state.failed = true; Err(err) } }
         }).map_err(py_error)?;
         Ok(frames.into_iter().map(|(id, ts, link, wire, data)| (id, ts, link, wire, PyBytes::new(py, &data).unbind())).collect())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture_path(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../darkflow/tests/data")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn extract_all(path: &str, include_udp: bool) -> (usize, Option<String>) {
+        let reader = CaptureReader::open(path)
+            .expect("fixture should open")
+            .0;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let table = FlowTable::new(3600, 120, None, sender, 60);
+        let mut state = FlowState {
+            reader,
+            table,
+            receiver,
+            stats: CaptureStats::default(),
+            include_udp,
+            packet_limit: usize::MAX,
+            interval_us: 60_000_000,
+            next_check: None,
+            last_timestamp: None,
+            eof: false,
+            failed: false,
+            read_error: None,
+        };
+        let runtime = Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
+
+        let mut flow_count = 0;
+        loop {
+            let (flows, _, done) = runtime
+                .block_on(state.step(1024))
+                .expect("FlowReader should return all readable flows");
+            flow_count += flows.len();
+            if done {
+                break;
+            }
+        }
+        (flow_count, state.read_error)
+    }
+
+    #[test]
+    fn flow_reader_returns_all_flows_from_normal_and_truncated_capture_prefixes() {
+        let normal = extract_all(&fixture_path("nmap_tcp_syn_version.pcap"), true);
+        assert_eq!(normal.0, 17);
+        assert!(normal.1.is_none(), "unexpected read error: {:?}", normal.1);
+
+        let truncated = extract_all(&fixture_path("nmap_tcp_syn_version_truncated.pcap"), true);
+        assert_eq!(truncated.0, 17);
+        assert!(
+            truncated
+                .1
+                .as_deref()
+                .is_some_and(|error| error.contains("incomplete record at offset 3653")),
+            "expected the truncated-tail error, got {:?}",
+            truncated.1
+        );
+
+        let mixed_protocols = extract_all(&fixture_path("nmap_udp_version.pcap"), true);
+        assert_eq!(mixed_protocols.0, 56);
+        assert!(mixed_protocols.1.is_none());
+
+        let tcp_only = extract_all(&fixture_path("nmap_udp_version.pcap"), false);
+        assert_eq!(tcp_only.0, 2);
+        assert!(tcp_only.1.is_none());
     }
 }

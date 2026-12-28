@@ -46,6 +46,11 @@ while True:
         pass
     if done:
         break
+
+# A malformed/truncated tail does not discard flows from the valid prefix.
+# Check this after draining the reader, even when done is true.
+if reader.read_error is not None:
+    raise RuntimeError(reader.read_error)
 ```
 
 Each flow record is:
@@ -62,7 +67,9 @@ The tuple orientation is the original `BasicFlow` orientation. Flow identity,
 direction, TCP state, timeout handling, teardown, and sequence update order
 come from the shared RustiFlow-derived implementation. The Python reader uses
 the same Ethernet/SLL/single-VLAN decoder and capture-clock policy as the
-offline CLI.
+offline CLI. If a capture read error occurs, the reader finalizes and returns
+all flows from the valid prefix; `read_error` exposes the error after the
+returned batches have been drained.
 
 ## Exact original-frame replay
 

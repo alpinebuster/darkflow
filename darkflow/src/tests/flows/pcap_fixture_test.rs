@@ -5,7 +5,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::{
-        flows::{flow::Flow, rusti_flow::RustiFlow, util::FlowExpireCause},
+        flows::{
+            cic_flow::CicFlow,
+            dark_flow::Darkflow,
+            flow::Flow,
+            rusti_flow::RustiFlow,
+            util::FlowExpireCause,
+        },
         pcap::read_pcap_file,
     };
 
@@ -23,6 +29,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cic_and_sequence_modes_export_identical_flow_boundaries() {
+        for name in ["nmap_tcp_syn_version.pcap", "nmap_udp_version.pcap"] {
+            let cic = extract_fixture_as::<CicFlow>(name).await;
+            let sequence = extract_fixture_as::<Darkflow>(name).await;
+
+            let mut cic_boundaries: Vec<_> = cic
+                .iter()
+                .map(|flow| {
+                    (
+                        flow.basic_flow.flow_key().to_string(),
+                        flow.basic_flow.first_timestamp_us,
+                        flow.basic_flow.last_timestamp_us,
+                        flow.basic_flow.flow_expire_cause.as_str().to_owned(),
+                    )
+                })
+                .collect();
+            let mut sequence_boundaries: Vec<_> = sequence
+                .iter()
+                .map(|flow| {
+                    (
+                        flow.basic_flow.flow_key().to_string(),
+                        flow.basic_flow.first_timestamp_us,
+                        flow.basic_flow.last_timestamp_us,
+                        flow.basic_flow.flow_expire_cause.as_str().to_owned(),
+                    )
+                })
+                .collect();
+
+            cic_boundaries.sort();
+            sequence_boundaries.sort();
+            assert_eq!(
+                cic_boundaries,
+                sequence_boundaries,
+                "CIC and sequence flow partition differs for {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn closed_output_stops_offline_dispatch() {
         let (sender, receiver) = mpsc::channel::<RustiFlow>(1);
         drop(receiver);
@@ -33,10 +78,10 @@ mod tests {
         assert_eq!(error.root_cause().to_string(), "output writer stopped");
     }
 
-    async fn extract_fixture(name: &str) -> Vec<RustiFlow> {
-        let (tx, mut rx) = mpsc::channel::<RustiFlow>(64);
+    async fn extract_fixture_as<T: Flow>(name: &str) -> Vec<T> {
+        let (tx, mut rx) = mpsc::channel::<T>(128);
 
-        read_pcap_file::<RustiFlow>(&fixture_path(name), tx, 1, 3600, 120, None, 60)
+        read_pcap_file::<T>(&fixture_path(name), tx, 1, 3600, 120, None, 60)
             .await
             .expect("fixture pcap should parse successfully");
 
@@ -46,6 +91,10 @@ mod tests {
         }
 
         flows
+    }
+
+    async fn extract_fixture(name: &str) -> Vec<RustiFlow> {
+        extract_fixture_as::<RustiFlow>(name).await
     }
 
     async fn exported_rows(name: &str) -> Vec<String> {

@@ -1,9 +1,8 @@
 use crate::packet_features::PacketFeatures;
-use common::wire::{
-    EthernetHeader, LinuxCookedHeader, VlanTag, ETHER_TYPE_IPV4, ETHER_TYPE_IPV6,
-    ETHER_TYPE_VLAN,
-};
 use common::ip_protocol;
+use common::wire::{
+    EthernetHeader, LinuxCookedHeader, VlanTag, ETHER_TYPE_IPV4, ETHER_TYPE_IPV6, ETHER_TYPE_VLAN,
+};
 use log::{debug, error};
 use zerocopy::FromBytes;
 
@@ -47,8 +46,7 @@ pub(crate) fn decode_frame_with_metadata(
                 && ip_header >= 20
                 && features.ip_flags & 1 == 0
                 && (20..=60).contains(&features.header_length)
-                && ip_header + usize::from(features.header_length)
-                    <= usize::from(features.length)
+                && ip_header + usize::from(features.header_length) <= usize::from(features.length)
                 && usize::from(features.length) <= payload.len()
             {
                 (ip_header + usize::from(features.header_length)) as u8
@@ -74,5 +72,6 @@ pub(crate) fn decode_frame(
     timestamp_us: i64,
     capture_tcp_payload: bool,
 ) -> Option<PacketFeatures> {
-    decode_frame_with_metadata(data, timestamp_us, capture_tcp_payload).map(|(features, _)| features)
+    decode_frame_with_metadata(data, timestamp_us, capture_tcp_payload)
+        .map(|(features, _)| features)
 }

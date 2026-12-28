@@ -9,8 +9,8 @@ mod flows;
 #[cfg(target_os = "linux")]
 mod interfaces;
 mod output;
-mod packet_features;
 mod packet_decoder;
+mod packet_features;
 mod pcap;
 #[cfg(target_os = "linux")]
 mod profiling;

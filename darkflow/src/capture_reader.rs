@@ -133,13 +133,11 @@ impl CaptureReader {
 
     /// FlowReader may recover only a parser-classified incomplete final record.
     #[allow(dead_code)]
-    #[allow(dead_code)]
     pub(crate) fn recover_truncated_tail(mut self) -> Self {
         self.allow_truncated_tail = true;
         self
     }
 
-    #[allow(dead_code)]
     #[allow(dead_code)]
     pub(crate) fn truncated_tail_offset(&self) -> Option<usize> {
         self.truncated_tail_offset

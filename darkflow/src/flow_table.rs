@@ -172,6 +172,7 @@ where
 
     /// Number of live flow entries (excludes completed flows in the output queue).
     #[allow(dead_code)]
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.flow_map.len()
     }

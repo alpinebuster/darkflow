@@ -216,15 +216,18 @@ fn py_error(error: anyhow::Error) -> PyErr { PyRuntimeError::new_err(format!("{e
 #[pymethods]
 impl FlowReader {
     #[new]
-    #[pyo3(signature = (path, active_timeout=120, idle_timeout=30, expiration_check_interval=5, include_udp=false, packet_limit=None))]
+    // Defaults mirror the RustiFlow/DarkFlow CLI. Dataset-specific pipelines
+    // pass their own timeout and protocol policy explicitly.
+    #[pyo3(signature = (path, active_timeout=3600, idle_timeout=120, expiration_check_interval=60, include_udp=true, packet_limit=None))]
     fn new(path: &str, active_timeout: u64, idle_timeout: u64, expiration_check_interval: u64,
         include_udp: bool, packet_limit: Option<usize>) -> PyResult<Self> {
         if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
             return Err(PyValueError::new_err("positive packet_limit and representable positive expiration_check_interval required"));
         }
-        let reader = CaptureReader::open_with_policy(path, true)
-            .map_err(py_error)?
-            .recover_truncated_tail();
+        // Use the same capture/timestamp policy as the CLI. Strict pcapng
+        // parsing and Python-only truncated-tail recovery can change the
+        // record stream and therefore Flow IDs and sequence features.
+        let reader = CaptureReader::open(path).map_err(py_error)?.0;
         let (sender, receiver) = mpsc::unbounded_channel();
         let table = FlowTable::new(active_timeout, idle_timeout, None, sender, expiration_check_interval);
         let runtime = Builder::new_current_thread().build().map_err(|e| py_error(e.into()))?;
@@ -355,7 +358,7 @@ impl FrameState {
 impl FrameReader {
     #[new]
     fn new(path: &str) -> PyResult<Self> {
-        Ok(Self { state: Mutex::new(FrameState { reader: CaptureReader::open_with_policy(path, true).map_err(py_error)?, next: 0, failed: false }) })
+        Ok(Self { state: Mutex::new(FrameState { reader: CaptureReader::open(path).map_err(py_error)?.0, next: 0, failed: false }) })
     }
     fn read_selected(&self, py: Python<'_>, indices: Vec<u64>) -> PyResult<Vec<PyFrame>> {
         if indices.len() > MAX_BATCH { return Err(PyValueError::new_err("at most 8192 ordinals per call")); }

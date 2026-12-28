@@ -79,6 +79,7 @@ impl CaptureReader {
     /// Open with strict metadata handling when requested. Strictness does not
     /// imply truncated-tail recovery; that is enabled explicitly by FlowReader.
     #[allow(dead_code)]
+    #[allow(dead_code)]
     pub(crate) fn open_with_policy(path: &str, strict: bool) -> anyhow::Result<Self> {
         let file = File::open(path).with_context(|| format!("cannot open {path}"))?;
         Self::from_file(path, file, strict)
@@ -133,11 +134,13 @@ impl CaptureReader {
 
     /// FlowReader may recover only a parser-classified incomplete final record.
     #[allow(dead_code)]
+    #[allow(dead_code)]
     pub(crate) fn recover_truncated_tail(mut self) -> Self {
         self.allow_truncated_tail = true;
         self
     }
 
+    #[allow(dead_code)]
     #[allow(dead_code)]
     pub(crate) fn truncated_tail_offset(&self) -> Option<usize> {
         self.truncated_tail_offset

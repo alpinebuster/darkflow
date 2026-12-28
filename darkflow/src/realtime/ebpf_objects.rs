@@ -13,7 +13,7 @@ const EBPF_TARGET: &str = "bpfel-unknown-none";
 
 #[cfg(embedded_ebpf)]
 pub(super) fn embedded(program: &str) -> Option<&'static [u8]> {
-    if configured_ebpf_dir().is_some() {
+    if std::env::var_os(EBPF_DIR_ENV).is_some() {
         return None;
     }
     match program {
@@ -92,11 +92,6 @@ fn ebpf_search_dirs(
     let development = development_target_dir.join(EBPF_TARGET).join(profile);
 
     installed.into_iter().chain([development]).collect()
-}
-
-#[cfg(embedded_ebpf)]
-fn configured_ebpf_dir() -> Option<std::ffi::OsString> {
-    std::env::var_os(EBPF_DIR_ENV)
 }
 
 fn development_target_dir() -> PathBuf {

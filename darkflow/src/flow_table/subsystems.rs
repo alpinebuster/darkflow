@@ -1,11 +1,15 @@
 //! Run with scripts/verification/subsystems.py. Timings are independent, never additive.
 use super::{BatchCanonicalizer, FlowTable};
+#[cfg(feature = "compact-flow")]
+use crate::flows::rusti_flow::compact::CompactFlow as RustiFlow;
+#[cfg(not(feature = "compact-flow"))]
+use crate::flows::rusti_flow::RustiFlow;
 use crate::{
     args::{ExportMethodType, OutputConfig},
     flows::{row::CsvRow, util::FlowExpireCause},
     output::{spawn_output_writer, FlowSink},
     pcap::decode_frame,
-    Flow, SelectedRustiFlow as RustiFlow,
+    Flow,
 };
 use std::{env, fmt::Write, fs, hint::black_box, time::Instant};
 use tokio::sync::mpsc;

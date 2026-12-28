@@ -7,9 +7,14 @@ use common::ip_protocol;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyBytes};
 use tokio::{runtime::{Builder, Runtime}, sync::mpsc::{self, UnboundedReceiver}};
 
-use crate::{capture_reader::{CaptureReader, CapturedPacket}, flow_table::FlowTable,
+use crate::{
+    capture_reader::{CaptureReader, CapturedPacket},
+    flow_table::FlowTable,
     flows::{dark_flow::Darkflow, row::Record, util::FlowExpireCause},
-    network_packet, packet_features::PacketFeatures, Flow, MAX_BATCH};
+    packet_decoder::decode_frame_with_metadata,
+    packet_features::PacketFeatures,
+    Flow, MAX_BATCH,
+};
 
 // Only the synchronous, single-reader offline task uses this metadata. Each
 // packet is submitted individually (no run/batch combining inside FlowTable),
@@ -58,32 +63,27 @@ fn timestamp_ns(packet: &CapturedPacket<'_>) -> Result<i64> {
     i64::try_from(packet.timestamp_ns).context("capture timestamp outside signed nanosecond range")
 }
 
-fn decode_native(packet: &CapturedPacket<'_>, include_udp: bool) -> Result<Option<(PacketFeatures, u8)>> {
-    let Some((ip, _)) = network_packet(packet.data, packet.linktype)? else { return Ok(None); };
-    let version = ip[0] >> 4;
-    let features = if version == 4 {
-        PacketFeatures::from_ipv4_packet(ip, packet.timestamp_us, false)
-    } else {
-        PacketFeatures::from_ipv6_packet(ip, packet.timestamp_us, false)
+fn decode_native(
+    packet: &CapturedPacket<'_>,
+    include_udp: bool,
+) -> Result<Option<(PacketFeatures, u8)>> {
+    let Some((features, header)) =
+        decode_frame_with_metadata(packet.data, packet.timestamp_us, false)
+    else {
+        return Ok(None);
     };
-    let Some(features) = features else { return Ok(None); };
-    // Tor flow classification is TCP-only by default. The legacy opt-in
-    // keeps the previous TCP/UDP/ICMPv4/ICMPv6 set for non-Tor experiments.
+    // The dataset policy is TCP-only by default. The opt-in protocol set is
+    // identical for every caller; flow direction, keying, timeout and teardown
+    // remain owned by the shared RustiFlow FlowTable/BasicFlow implementation.
     if features.protocol != ip_protocol::TCP
-        && !(include_udp && matches!(features.protocol,
-            ip_protocol::UDP | ip_protocol::ICMP | ip_protocol::ICMPV6))
+        && !(include_udp
+            && matches!(
+                features.protocol,
+                ip_protocol::UDP | ip_protocol::ICMP | ip_protocol::ICMPV6
+            ))
     {
         return Ok(None);
     }
-    // Same conservative merge metadata as the packet-level binding. Not a
-    // filter: native fragment acceptance and length semantics stay unchanged.
-    let ip_header = usize::from(ip[0] & 15) * 4;
-    let header = if version == 4 && features.protocol == ip_protocol::TCP
-        && ip_header >= 20 && features.ip_flags & 1 == 0
-        && (20..=60).contains(&features.header_length)
-        && ip_header + usize::from(features.header_length) <= usize::from(features.length)
-        && usize::from(features.length) <= ip.len()
-    { (ip_header + usize::from(features.header_length)) as u8 } else { 0 };
     Ok(Some((features, header)))
 }
 
@@ -192,9 +192,21 @@ impl FlowState {
     }
 }
 
-// id, protocol, full count, first/last us, expiration cause, feature matrix,
-// TCP header bytes, little-endian u64 capture record ordinals.
-type PyFlow = (u64, u8, u64, i64, i64, String, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>);
+// id, protocol, oriented endpoints, full count, first/last us, expiration
+// cause, feature matrix, TCP header bytes, little-endian u64 record ordinals.
+type Endpoints = (String, u16, String, u16);
+type PyFlow = (
+    u64,
+    u8,
+    Endpoints,
+    u64,
+    i64,
+    i64,
+    String,
+    Py<PyBytes>,
+    Py<PyBytes>,
+    Py<PyBytes>,
+);
 
 #[pyclass(module = "darkflow_native")]
 pub(crate) struct FlowReader { state: Mutex<FlowState>, runtime: Runtime }
@@ -263,15 +275,51 @@ impl FlowReader {
             let flows: Vec<_> = flows.into_iter().map(|f| {
                 let bytes = f.flow.packet_seq.f64_le_bytes();
                 let ordinals: Vec<u8> = f.ordinals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                (f.id, f.flow.basic_flow.protocol, f.full_n, f.flow.basic_flow.first_timestamp_us,
-                    f.flow.basic_flow.last_timestamp_us, f.flow.basic_flow.flow_expire_cause.as_str().to_owned(),
-                    bytes, f.headers, ordinals)
+                let basic = &f.flow.basic_flow;
+                let endpoints = (
+                    basic.ip_source.to_string(),
+                    basic.port_source,
+                    basic.ip_destination.to_string(),
+                    basic.port_destination,
+                );
+                (
+                    f.id,
+                    basic.protocol,
+                    endpoints,
+                    f.full_n,
+                    basic.first_timestamp_us,
+                    basic.last_timestamp_us,
+                    basic.flow_expire_cause.as_str().to_owned(),
+                    bytes,
+                    f.headers,
+                    ordinals,
+                )
             }).collect();
             Ok((flows, stats, done))
         }).map_err(py_error)?;
-        Ok((flows.into_iter().map(|(id, protocol, n, first, last, cause, data, headers, ordinals)|
-            (id, protocol, n, first, last, cause, PyBytes::new(py, &data).unbind(),
-            PyBytes::new(py, &headers).unbind(), PyBytes::new(py, &ordinals).unbind())).collect(), stats, done))
+        Ok((
+            flows
+                .into_iter()
+                .map(
+                    |(id, protocol, endpoints, n, first, last, cause, data, headers, ordinals)| {
+                        (
+                            id,
+                            protocol,
+                            endpoints,
+                            n,
+                            first,
+                            last,
+                            cause,
+                            PyBytes::new(py, &data).unbind(),
+                            PyBytes::new(py, &headers).unbind(),
+                            PyBytes::new(py, &ordinals).unbind(),
+                        )
+                    },
+                )
+                .collect(),
+            stats,
+            done,
+        ))
     }
 }
 

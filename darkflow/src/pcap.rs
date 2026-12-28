@@ -3,18 +3,15 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use crate::capture_reader::CaptureReader;
 use crate::flow_key::ShardSelector;
 use crate::output::FlowSink;
+use crate::packet_decoder::decode_frame;
 use crate::Flow;
 use crate::{
     flow_table::{finish_shard_workers, FlowTable},
     packet_features::PacketFeatures,
 };
 use anyhow::Context;
-use common::wire::{
-    EthernetHeader, LinuxCookedHeader, VlanTag, ETHER_TYPE_IPV4, ETHER_TYPE_IPV6, ETHER_TYPE_VLAN,
-};
-use log::{debug, error};
+use log::debug;
 use tokio::{sync::mpsc, task::JoinSet};
-use zerocopy::FromBytes;
 
 #[cfg(test)]
 pub async fn read_pcap_file<T>(
@@ -138,49 +135,6 @@ async fn dispatch_packets(
         }
     }
     result
-}
-
-/// Locate the network header once, then decode Ethernet and Linux cooked
-/// frames through the same IP parser, including single-tag VLAN captures.
-pub(crate) fn decode_frame(
-    data: &[u8],
-    timestamp_us: i64,
-    capture_tcp_payload: bool,
-) -> Option<PacketFeatures> {
-    let Ok((ethernet, ethernet_payload)) = EthernetHeader::ref_from_prefix(data) else {
-        error!("Error parsing packet...");
-        return None;
-    };
-    let (mut ether_type, mut payload) = match ethernet.ether_type.get() {
-        kind @ (ETHER_TYPE_IPV4 | ETHER_TYPE_IPV6 | ETHER_TYPE_VLAN) => (kind, ethernet_payload),
-        _ => {
-            let Ok((cooked, payload)) = LinuxCookedHeader::ref_from_prefix(data) else {
-                debug!("Packet too short for Linux cooked capture header");
-                return None;
-            };
-            (cooked.protocol.get(), payload)
-        }
-    };
-    if ether_type == ETHER_TYPE_VLAN {
-        let Ok((tag, inner)) = VlanTag::ref_from_prefix(payload) else {
-            debug!("VLAN packet too short to contain inner EtherType");
-            return None;
-        };
-        ether_type = tag.ether_type.get();
-        payload = inner;
-    }
-    match ether_type {
-        ETHER_TYPE_IPV4 => {
-            PacketFeatures::from_ipv4_packet(payload, timestamp_us, capture_tcp_payload)
-        }
-        ETHER_TYPE_IPV6 => {
-            PacketFeatures::from_ipv6_packet(payload, timestamp_us, capture_tcp_payload)
-        }
-        _ => {
-            debug!("Unsupported EtherType: {ether_type:#06x}");
-            None
-        }
-    }
 }
 
 /// Packets routed to a shard per channel send.

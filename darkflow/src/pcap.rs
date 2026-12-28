@@ -3,7 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use crate::capture_reader::CaptureReader;
 use crate::flow_key::ShardSelector;
 use crate::output::FlowSink;
-use crate::packet_decoder::decode_frame;
+pub(crate) use crate::packet_decoder::decode_frame;
 use crate::Flow;
 use crate::{
     flow_table::{finish_shard_workers, FlowTable},

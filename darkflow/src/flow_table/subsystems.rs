@@ -5,7 +5,7 @@ use crate::{
     flows::{row::CsvRow, util::FlowExpireCause},
     output::{spawn_output_writer, FlowSink},
     pcap::decode_frame,
-    Flow, RustiFlow,
+    Flow, SelectedRustiFlow as RustiFlow,
 };
 use std::{env, fmt::Write, fs, hint::black_box, time::Instant};
 use tokio::sync::mpsc;

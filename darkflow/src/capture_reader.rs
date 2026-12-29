@@ -38,8 +38,6 @@ pub(crate) struct CaptureReader {
     blocks: Box<dyn PcapReaderIterator + Send>,
     cursor: usize,
     format: CaptureFormat,
-    allow_truncated_tail: bool,
-    truncated_tail_offset: Option<usize>,
 }
 
 enum CaptureFormat {
@@ -76,8 +74,8 @@ impl CaptureReader {
         Ok((Self::from_file(path, file, false)?, input))
     }
 
-    /// Open with strict metadata handling when requested. Strictness does not
-    /// imply truncated-tail recovery; that is enabled explicitly by FlowReader.
+    /// Open with strict metadata handling when requested. Incomplete final
+    /// records are always reported as errors, matching the CLI reader.
     #[allow(dead_code)]
     pub(crate) fn open_with_policy(path: &str, strict: bool) -> anyhow::Result<Self> {
         let file = File::open(path).with_context(|| format!("cannot open {path}"))?;
@@ -126,21 +124,7 @@ impl CaptureReader {
             blocks,
             cursor: 0,
             format,
-            allow_truncated_tail: false,
-            truncated_tail_offset: None,
         })
-    }
-
-    /// FlowReader may recover only a parser-classified incomplete final record.
-    #[allow(dead_code)]
-    pub(crate) fn recover_truncated_tail(mut self) -> Self {
-        self.allow_truncated_tail = true;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn truncated_tail_offset(&self) -> Option<usize> {
-        self.truncated_tail_offset
     }
 
     /// Yield a window of packets borrowing the current parser buffer. A partly
@@ -178,10 +162,6 @@ impl CaptureReader {
                     Err(PcapError::Eof | PcapError::UnexpectedEof) => {
                         self.format
                             .check_truncated_record(self.blocks.data(), offset)?;
-                        if self.allow_truncated_tail {
-                            self.truncated_tail_offset = Some(offset);
-                            return Ok(None);
-                        }
                         bail!("incomplete record at offset {offset}");
                     }
                     Err(error) => bail!("read failed at offset {offset}: {error}"),
@@ -189,10 +169,6 @@ impl CaptureReader {
                 Err(PcapError::UnexpectedEof) => {
                     self.format
                         .check_truncated_record(self.blocks.data(), offset)?;
-                    if self.allow_truncated_tail {
-                        self.truncated_tail_offset = Some(offset);
-                        return Ok(None);
-                    }
                     bail!("incomplete record at offset {offset}");
                 }
                 Err(PcapError::BufferTooSmall) => {

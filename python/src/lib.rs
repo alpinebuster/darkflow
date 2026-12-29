@@ -23,7 +23,7 @@ mod output;
 use flows::flow::Flow;
 
 const API_VERSION: u32 = 3;
-const FLOW_API_VERSION: u32 = 5;
+const FLOW_API_VERSION: u32 = 6;
 const MAX_BATCH: usize = 8192;
 
 use pyo3::prelude::*;

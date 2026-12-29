@@ -12,7 +12,7 @@ From the repository root:
 maturin develop --manifest-path python/Cargo.toml --release
 ```
 
-The extension exports `API_VERSION == 3`, `FLOW_API_VERSION == 5`, and
+The extension exports `API_VERSION == 3`, `FLOW_API_VERSION == 6`, and
 `FEATURE_NAMES`.
 
 ## Flow extraction

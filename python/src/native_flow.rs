@@ -287,15 +287,6 @@ impl FlowReader {
             last_timestamp: None, eof: false, failed: false, read_error: None }) })
     }
 
-    /// Byte offset of a parser-classified incomplete final record, if encountered.
-    /// Query after done=true; `read_error` contains the corresponding error.
-    #[getter]
-    fn truncated_tail_offset(&self) -> PyResult<Option<usize>> {
-        let state = self.state.lock()
-            .map_err(|_| PyRuntimeError::new_err("flow reader lock poisoned"))?;
-        Ok(state.reader.truncated_tail_offset())
-    }
-
     /// Capture read error, if any. Valid-prefix flows are returned before this
     /// becomes relevant; inspect it after `done` is true.
     #[getter]

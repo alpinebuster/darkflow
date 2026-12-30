@@ -59,10 +59,6 @@ impl Flow for NativeFlow {
     }
 }
 
-fn timestamp_ns(packet: &CapturedPacket<'_>) -> Result<i64> {
-    i64::try_from(packet.timestamp_ns).context("capture timestamp outside signed nanosecond range")
-}
-
 fn decode_native(
     packet: &CapturedPacket<'_>,
     include_udp: bool,
@@ -89,7 +85,8 @@ fn decode_native(
 
 // Capture stats are based on all records (including rejected packets), at
 // nanosecond precision. Flow features/durations use native CLI microseconds.
-type Stats = (u64, u64, Option<i64>, Option<i64>, u64, u64);
+// Python ints can represent the full Chrono capture range, unlike i64 ns.
+type Stats = (u64, u64, Option<i128>, Option<i128>, u64, u128);
 #[derive(Default)]
 struct CaptureStats {
     count: u64,
@@ -98,11 +95,11 @@ struct CaptureStats {
     udp: u64,
     icmp: u64,
     icmpv6: u64,
-    first: Option<i64>,
-    last: Option<i64>,
-    previous: Option<i64>,
+    first: Option<i128>,
+    last: Option<i128>,
+    previous: Option<i128>,
     regressions: u64,
-    max_backward: u64,
+    max_backward: u128,
 }
 impl CaptureStats {
     fn observe_protocol(&mut self, protocol: u8) {
@@ -119,7 +116,7 @@ impl CaptureStats {
         (self.tcp, self.udp, self.icmp, self.icmpv6)
     }
 
-    fn observe(&mut self, ns: i64) -> u64 {
+    fn observe(&mut self, ns: i128) -> u64 {
         let ordinal = self.count;
         self.count += 1;
         self.first = Some(self.first.map_or(ns, |t| t.min(ns)));
@@ -180,13 +177,7 @@ impl FlowState {
                         };
                         budget -= 1;
 
-                        let ordinal = match timestamp_ns(&captured) {
-                            Ok(timestamp_ns) => self.stats.observe(timestamp_ns),
-                            Err(error) => {
-                                capture_error = Some(format!("{error:#}"));
-                                break;
-                            }
-                        };
+                        let ordinal = self.stats.observe(captured.timestamp_ns);
                         let ts = captured.timestamp_us;
                         self.last_timestamp = Some(ts);
 
@@ -272,8 +263,8 @@ impl FlowReader {
     #[pyo3(signature = (path, active_timeout=3600, idle_timeout=120, expiration_check_interval=60, include_udp=true, packet_limit=None))]
     fn new(path: &str, active_timeout: u64, idle_timeout: u64, expiration_check_interval: u64,
         include_udp: bool, packet_limit: Option<usize>) -> PyResult<Self> {
-        if packet_limit == Some(0) || expiration_check_interval == 0 || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
-            return Err(PyValueError::new_err("positive packet_limit and representable positive expiration_check_interval required"));
+        if packet_limit == Some(0) || expiration_check_interval > i64::MAX as u64 / 1_000_000 {
+            return Err(PyValueError::new_err("positive packet_limit and representable expiration_check_interval required"));
         }
         // Use the same capture/timestamp policy as the CLI. Read errors are
         // retained on FlowReader after all flows from the valid prefix drain.
@@ -378,11 +369,11 @@ impl FlowReader {
     }
 }
 
-// Replay exact frames by persisted capture ordinal, without a second flow
-// partitioner or reconstructing packets that don't belong to the selection.
+// Replay the shared reader's snaplen-limited frames by capture ordinal,
+// without a second flow partitioner.
 struct FrameState { reader: CaptureReader, next: u64, failed: bool }
-type Frame = (u64, i64, i32, u32, Vec<u8>);
-type PyFrame = (u64, i64, i32, u32, Py<PyBytes>);
+type Frame = (u64, i128, i32, u32, Vec<u8>);
+type PyFrame = (u64, i128, i32, u32, Py<PyBytes>);
 #[pyclass(module = "darkflow_native")]
 pub(crate) struct FrameReader { state: Mutex<FrameState> }
 impl FrameState {
@@ -398,7 +389,7 @@ impl FrameState {
                 let ordinal = self.next;
                 self.next += 1;
                 if ordinal == indices[frames.len()] {
-                    frames.push((ordinal, timestamp_ns(&packet)?, packet.linktype, packet.wirelen, packet.data.to_vec()));
+                    frames.push((ordinal, packet.timestamp_ns, packet.linktype, packet.wirelen, packet.data.to_vec()));
                     if frames.len() == indices.len() { break; }
                 }
             }

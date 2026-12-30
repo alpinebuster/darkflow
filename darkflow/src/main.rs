@@ -35,7 +35,7 @@ use crate::flows::features::biflow::gpu;
 #[cfg(feature = "compact-flow")]
 use crate::flows::rusti_flow::compact::CompactFlow as SelectedRustiFlow;
 #[cfg(not(feature = "compact-flow"))]
-use crate::flows::rusti_flow::RustiFlow;
+use crate::flows::rusti_flow::RustiFlow as SelectedRustiFlow;
 use crate::realtime::{handle_realtime, replay_bench};
 use args::{
     Cli, CliCommand, Commands, ConfigFile, ExportConfig, FlowType, OutputConfig, ReplayBenchArgs,

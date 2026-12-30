@@ -6,9 +6,11 @@ mod tests {
 
     use crate::{
         flows::{
+            basic_flow::BasicFlow,
             cic_flow::CicFlow,
             dark_flow::Darkflow,
             flow::Flow,
+            lexnet_flow::Lexnetflow,
             rusti_flow::RustiFlow,
             util::FlowExpireCause,
         },
@@ -28,42 +30,75 @@ mod tests {
         row.split(',').count()
     }
 
+    fn boundaries<'a>(flows: impl IntoIterator<Item = &'a BasicFlow>) -> Vec<String> {
+        let mut rows: Vec<_> = flows.into_iter().map(Flow::dump).collect();
+        rows.sort();
+        rows
+    }
+
     #[tokio::test]
     async fn cic_and_sequence_modes_export_identical_flow_boundaries() {
-        for name in ["nmap_tcp_syn_version.pcap", "nmap_udp_version.pcap"] {
+        for name in [
+            "nmap_tcp_syn_version.pcap",
+            "nmap_udp_version.pcap",
+            "nmap_tcp_syn_version_nsec.pcap",
+            "nmap_tcp_syn_version_be.pcap",
+            "nmap_tcp_syn_version_two_if.pcapng",
+            "nmap_tcp_syn_version_be_binary_tsresol.pcapng",
+            "nmap_tcp_syn_version_sll.pcap",
+            "nmap_tcp_syn_version_vlan.pcap",
+        ] {
+            let reference = extract_fixture_as::<RustiFlow>(name).await;
             let cic = extract_fixture_as::<CicFlow>(name).await;
             let sequence = extract_fixture_as::<Darkflow>(name).await;
-
-            let mut cic_boundaries: Vec<_> = cic
-                .iter()
-                .map(|flow| {
-                    (
-                        flow.basic_flow.flow_key().to_string(),
-                        flow.basic_flow.first_timestamp_us,
-                        flow.basic_flow.last_timestamp_us,
-                        flow.basic_flow.flow_expire_cause.as_str().to_owned(),
-                    )
-                })
-                .collect();
-            let mut sequence_boundaries: Vec<_> = sequence
-                .iter()
-                .map(|flow| {
-                    (
-                        flow.basic_flow.flow_key().to_string(),
-                        flow.basic_flow.first_timestamp_us,
-                        flow.basic_flow.last_timestamp_us,
-                        flow.basic_flow.flow_expire_cause.as_str().to_owned(),
-                    )
-                })
-                .collect();
-
-            cic_boundaries.sort();
-            sequence_boundaries.sort();
+            let lexnet = extract_fixture_as::<Lexnetflow>(name).await;
+            let expected = boundaries(reference.iter().map(|flow| &flow.basic_flow));
             assert_eq!(
-                cic_boundaries,
-                sequence_boundaries,
-                "CIC and sequence flow partition differs for {name}"
+                boundaries(cic.iter().map(|flow| &flow.basic_flow)),
+                expected,
+                "CIC: {name}"
             );
+            assert_eq!(
+                boundaries(sequence.iter().map(|flow| &flow.basic_flow)),
+                expected,
+                "Darkflow: {name}"
+            );
+            assert_eq!(
+                boundaries(lexnet.iter().map(|flow| &flow.basic_flow)),
+                expected,
+                "Lexnetflow: {name}"
+            );
+
+            // Compare per-flow packet counts as well as key/time/cause. Sort
+            // pairs, not just keys: a five-tuple may have several lifetimes.
+            let mut expected: Vec<_> = reference
+                .iter()
+                .map(|flow| {
+                    (
+                        flow.basic_flow.dump(),
+                        flow.packet_len_stats.flow_count() as usize,
+                    )
+                })
+                .collect();
+            expected.sort();
+            let count_sequence = |basic: &BasicFlow, bytes: Vec<u8>| {
+                (
+                    basic.dump(),
+                    bytes.len() / (crate::sequence_fields::FEATURE_NAMES.len() * 8),
+                )
+            };
+            let mut actual: Vec<_> = sequence
+                .iter()
+                .map(|flow| count_sequence(&flow.basic_flow, flow.packet_seq.f64_le_bytes()))
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected, "Darkflow packet counts: {name}");
+            let mut actual: Vec<_> = lexnet
+                .iter()
+                .map(|flow| count_sequence(&flow.basic_flow, flow.packet_seq.f64_le_bytes()))
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected, "Lexnetflow packet counts: {name}");
         }
     }
 

@@ -681,5 +681,5 @@ struct PacketLookup {
     bucket_hint: Option<usize>,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(darkflow_python)))]
 mod subsystems;

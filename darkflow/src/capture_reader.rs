@@ -1,8 +1,7 @@
 //! Shared streaming PCAP/PCAPNG reader for the CLI and Python bindings.
 //!
-//! The CLI opens the permissive libpcap-compatible policy. The Python readers
-//! request strict per-interface linktype/snaplen metadata; FlowReader alone may
-//! discard a parser-classified incomplete final record.
+//! All callers use RustiFlow's libpcap-compatible packet and microsecond
+//! timestamp policy. Nanoseconds, linktype and wire length are metadata only.
 
 use std::fs::File;
 
@@ -51,10 +50,8 @@ enum CaptureFormat {
     PcapNg {
         big_endian: bool,
         interfaces: Vec<PcapNgInterface>,
-        /// The first interface's snaplen spans sections in CLI mode.
+        /// The first interface's snaplen spans sections, as in RustiFlow.
         snaplen: Option<u32>,
-        /// Strict mode uses each interface's own snaplen and exact ns time.
-        strict: bool,
     },
 }
 
@@ -62,7 +59,6 @@ struct PcapNgInterface {
     units_per_second: u64,
     offset_seconds: i64,
     linktype: i32,
-    snaplen: u32,
 }
 
 impl CaptureReader {
@@ -71,18 +67,10 @@ impl CaptureReader {
     pub(crate) fn open(path: &str) -> anyhow::Result<(Self, same_file::Handle)> {
         let file = File::open(path).with_context(|| format!("cannot open {path}"))?;
         let input = same_file::Handle::from_file(file.try_clone()?)?;
-        Ok((Self::from_file(path, file, false)?, input))
+        Ok((Self::from_file(path, file)?, input))
     }
 
-    /// Open with strict metadata handling when requested. Incomplete final
-    /// records are always reported as errors, matching the CLI reader.
-    #[allow(dead_code)]
-    pub(crate) fn open_with_policy(path: &str, strict: bool) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("cannot open {path}"))?;
-        Self::from_file(path, file, strict)
-    }
-
-    fn from_file(path: &str, file: File, strict: bool) -> anyhow::Result<Self> {
+    fn from_file(path: &str, file: File) -> anyhow::Result<Self> {
         #[cfg(all(
             feature = "io-uring-prefetch",
             target_os = "linux",
@@ -109,7 +97,6 @@ impl CaptureReader {
                     big_endian: section.big_endian(),
                     interfaces: Vec::new(),
                     snaplen: None,
-                    strict,
                 },
             ),
             Ok((_, PcapBlockOwned::Legacy(_) | PcapBlockOwned::NG(_))) => {
@@ -157,15 +144,12 @@ impl CaptureReader {
                     )
                 }
                 Err(PcapError::Eof) => return Ok(None),
-                Err(PcapError::Incomplete(_)) => match self.blocks.refill() {
-                    Ok(()) => continue,
-                    Err(PcapError::Eof | PcapError::UnexpectedEof) => {
-                        self.format
-                            .check_truncated_record(self.blocks.data(), offset)?;
-                        bail!("incomplete record at offset {offset}");
+                Err(PcapError::Incomplete(_)) => {
+                    if let Err(error) = self.blocks.refill() {
+                        bail!("read failed at offset {offset}: {error}");
                     }
-                    Err(error) => bail!("read failed at offset {offset}: {error}"),
-                },
+                    continue;
+                }
                 Err(PcapError::UnexpectedEof) => {
                     self.format
                         .check_truncated_record(self.blocks.data(), offset)?;
@@ -256,7 +240,6 @@ fn enhanced_packet<'a>(
     epb: pcap_parser::pcapng::EnhancedPacketBlock<'a>,
     interfaces: &[PcapNgInterface],
     snaplen: Option<u32>,
-    strict: bool,
     offset: usize,
 ) -> anyhow::Result<CapturedPacket<'a>> {
     let interface = pcapng_interface(interfaces, epb.if_id, offset)?;
@@ -264,20 +247,12 @@ fn enhanced_packet<'a>(
     let timestamp_us = interface.timestamp_us(units, offset)?;
     Ok(CapturedPacket {
         timestamp_us,
-        timestamp_ns: if strict {
-            interface.timestamp_ns(units)
-        } else {
-            i128::from(timestamp_us) * 1_000
-        },
+        timestamp_ns: interface.timestamp_ns(units, timestamp_us),
         linktype: interface.linktype,
         wirelen: epb.origlen,
         data: truncate_to_snaplen(
             &epb.data[..epb.data.len().min(epb.caplen as usize)],
-            if strict {
-                interface.snaplen
-            } else {
-                snaplen.unwrap_or(MAXIMUM_SNAPLEN)
-            },
+            snaplen.unwrap_or(MAXIMUM_SNAPLEN),
         ),
     })
 }
@@ -293,7 +268,6 @@ impl CaptureFormat {
             big_endian,
             ref interfaces,
             snaplen,
-            strict,
         } = *self
         else {
             return None;
@@ -307,13 +281,7 @@ impl CaptureFormat {
         .ok()?;
         let record_offset = offset + *cursor;
         *cursor = buffer.len() - rest.len();
-        Some(enhanced_packet(
-            epb,
-            interfaces,
-            snaplen,
-            strict,
-            record_offset,
-        ))
+        Some(enhanced_packet(epb, interfaces, snaplen, record_offset))
     }
 
     fn packet<'a>(
@@ -336,16 +304,12 @@ impl CaptureFormat {
                     big_endian,
                     interfaces,
                     snaplen,
-                    strict,
                 },
                 PcapBlockOwned::NG(block),
             ) => match block {
                 Block::SectionHeader(section) => {
                     *big_endian = section.big_endian();
                     interfaces.clear();
-                    if *strict {
-                        *snaplen = None;
-                    }
                     Ok(None)
                 }
                 Block::InterfaceDescription(idb) => {
@@ -360,12 +324,11 @@ impl CaptureFormat {
                         units_per_second,
                         offset_seconds: if_tsoffset(&idb.options, *big_endian),
                         linktype: idb.linktype.0,
-                        snaplen: effective_snaplen(idb.snaplen),
                     });
                     Ok(None)
                 }
                 Block::EnhancedPacket(epb) => {
-                    enhanced_packet(epb, interfaces, *snaplen, *strict, offset).map(Some)
+                    enhanced_packet(epb, interfaces, *snaplen, offset).map(Some)
                 }
                 // Simple Packet Blocks have no timestamp; use interface zero's offset.
                 Block::SimplePacket(spb) => {
@@ -373,20 +336,12 @@ impl CaptureFormat {
                     let timestamp_us = interface.timestamp_us(0, offset)?;
                     Ok(Some(CapturedPacket {
                         timestamp_us,
-                        timestamp_ns: if *strict {
-                            interface.timestamp_ns(0)
-                        } else {
-                            i128::from(timestamp_us) * 1_000
-                        },
+                        timestamp_ns: interface.timestamp_ns(0, timestamp_us),
                         linktype: interface.linktype,
                         wirelen: spb.origlen,
                         data: truncate_to_snaplen(
                             &spb.data[..spb.data.len().min(spb.origlen as usize)],
-                            if *strict {
-                                interface.snaplen
-                            } else {
-                                snaplen.unwrap_or(MAXIMUM_SNAPLEN)
-                            },
+                            snaplen.unwrap_or(MAXIMUM_SNAPLEN),
                         ),
                     }))
                 }
@@ -465,12 +420,18 @@ impl PcapNgInterface {
         Ok(seconds * 1_000_000 + micros as i64)
     }
 
-    fn timestamp_ns(&self, units: u64) -> i128 {
-        let scale = u128::from(self.units_per_second);
-        let seconds = i128::from(units / self.units_per_second) + i128::from(self.offset_seconds);
-        let fraction_ns =
-            (u128::from(units % self.units_per_second) * 1_000_000_000 / scale) as i128;
-        seconds * 1_000_000_000 + fraction_ns
+    fn timestamp_ns(&self, units: u64, timestamp_us: i64) -> i128 {
+        // The flow clock has already been validated and rounded down to us.
+        // Only calculate the sub-microsecond remainder for raw metadata.
+        let remainder_ns = match self.units_per_second {
+            1_000_000 => 0,
+            1_000_000_000 => units % 1_000,
+            scale => {
+                (u128::from(units % scale) * 1_000_000_000 / u128::from(scale) % 1_000)
+                    as u64
+            }
+        };
+        i128::from(timestamp_us) * 1_000 + i128::from(remainder_ns)
     }
 }
 

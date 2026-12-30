@@ -2,6 +2,7 @@ use std::{env, process::Command};
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(embedded_ebpf)");
+    println!("cargo:rustc-check-cfg=cfg(darkflow_python)");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }

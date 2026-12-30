@@ -6,13 +6,8 @@ mod tests {
 
     use crate::{
         flows::{
-            basic_flow::BasicFlow,
-            cic_flow::CicFlow,
-            dark_flow::Darkflow,
-            flow::Flow,
-            lexnet_flow::Lexnetflow,
-            rusti_flow::RustiFlow,
-            util::FlowExpireCause,
+            basic_flow::BasicFlow, cic_flow::CicFlow, dark_flow::Darkflow, flow::Flow,
+            lexnet_flow::Lexnetflow, rusti_flow::RustiFlow, util::FlowExpireCause,
         },
         pcap::read_pcap_file,
     };

@@ -426,10 +426,7 @@ impl PcapNgInterface {
         let remainder_ns = match self.units_per_second {
             1_000_000 => 0,
             1_000_000_000 => units % 1_000,
-            scale => {
-                (u128::from(units % scale) * 1_000_000_000 / u128::from(scale) % 1_000)
-                    as u64
-            }
+            scale => (u128::from(units % scale) * 1_000_000_000 / u128::from(scale) % 1_000) as u64,
         };
         i128::from(timestamp_us) * 1_000 + i128::from(remainder_ns)
     }

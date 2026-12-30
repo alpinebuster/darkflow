@@ -6,12 +6,14 @@ pcap and pcapng files offline. On Linux it can also capture live traffic
 through eBPF classifiers built with [Aya](https://aya-rs.dev/). Both modes feed
 the same flow table, so their flow semantics match.
 
-## Quick start
-
 After installing the [build prerequisites](#prerequisites), run
 `cargo build --release` and use `target/release/darkflow`. The standard
-build needs no feature flags. Realtime capture requires Linux and capture
-privileges. The examples below assume the binary is on your PATH.
+build needs no feature flags.
+
+## Quick start
+
+Realtime capture requires Linux and capture privileges. The examples below
+assume the binary is on your PATH.
 
 ```bash
 darkflow -f darkflow pcap trace.pcap                            # writes output.parquet
@@ -111,7 +113,7 @@ Commands:
 
 - `pcap <path>` reads a classic pcap or pcapng file.
 - `realtime <interface> [--ingress-only] [--promiscuous]` captures live traffic.
-- `replay-bench` benchmarks the realtime userspace pipeline; see [Replay benchmark](#replay-benchmark).
+- `replay-bench` benchmarks the realtime userspace pipeline; see [Replay benchmark](docs/profiling/README.md#userspace-replay).
 
 ## Flow semantics
 
@@ -234,38 +236,6 @@ On x86-64 mlx5 hosts, `DARKFLOW_VERBS_STRIDING=1048576x64` enables
 with one hardware timestamp per frame. For larger bursts,
 `DARKFLOW_VERBS_STRIDING=2097152x64` doubles the packet and completion
 storage per queue. Check available locked memory and measure packet age.
-
-### Tuning and experiments
-
-The `rustiflow` compact exporter handles ordered two-way TCP and UDP and
-expands to general state as needed. For a dedicated high-cardinality
-one-way UDP workload, see the [layout measurements](docs/configuration.md#build-and-state).
-
-For many simultaneous two-way flows, try the experimental
-[deferred measurements](docs/profiling/experiments.md#deferred-measurements)
-with `cargo build --release --features deferred-biflow`. This batches up to
-16 observations per tuple and stores original endpoints separately. It
-changes when statistics are calculated and keeps the full CSV and Parquet
-schemas. TCP teardown and expiry stay immediate.
-
-For larger tables, `--features dense-biflow,staged-flow-lookup` puts the
-full lookup key and frequently updated state in a 128-byte entry on x86-64.
-See [dense bidirectional state](docs/profiling/experiments.md#dense-bidirectional-state)
-for memory costs, latency and how to enable staged lookup.
-
-For flows with gaps, retransmissions or sequence wrap, the experimental
-[`sparse-biflow`](docs/profiling/experiments.md#sparse-tcp-history) layout
-can retain the dense measurements alongside ordinary TCP range history.
-For changing advertised windows or TCP options, try
-[`variable-biflow`](docs/profiling/experiments.md#variable-tcp-windows-and-headers).
-It includes sparse sequence tracking and allocates extra statistics
-only for the measurements that vary.
-
-On Linux x86-64, the experimental [GPU fold worker](docs/profiling/experiments.md#gpu-fold-worker)
-can process ordered measurement batches from either layout. Build with
-`--features gpu-fold` and supply a positive `DARKFLOW_GPU_SLOTS` and an
-absolute `DARKFLOW_GPU_LIBRARY` path to enable it. Cargo needs no CUDA
-installation. Leave the feature out for a CPU-only build.
 
 The [runtime inventory](docs/configuration.md#runtime-inventory) covers
 queue limits, [event-ring sizing](docs/configuration.md#sizing-event-rings),
@@ -424,6 +394,38 @@ logs.
 Linux x86-64 and AArch64 builds can add `--features io-uring-prefetch`
 for regular captures of at least 256 MiB. Benchmark [cold and warm reads](docs/profiling/README.md#offline-files)
 on your storage. Failed hints fall back to ordinary reads.
+
+### Tuning and experiments
+
+The `rustiflow` compact exporter handles ordered two-way TCP and UDP and
+expands to general state as needed. For a dedicated high-cardinality
+one-way UDP workload, see the [layout measurements](docs/configuration.md#build-and-state).
+
+For many simultaneous two-way flows, try the experimental
+[deferred measurements](docs/profiling/experiments.md#deferred-measurements)
+with `cargo build --release --features deferred-biflow`. This batches up to
+16 observations per tuple and stores original endpoints separately. It
+changes when statistics are calculated and keeps the full CSV and Parquet
+schemas. TCP teardown and expiry stay immediate.
+
+For larger tables, `--features dense-biflow,staged-flow-lookup` puts the
+full lookup key and frequently updated state in a 128-byte entry on x86-64.
+See [dense bidirectional state](docs/profiling/experiments.md#dense-bidirectional-state)
+for memory costs, latency and how to enable staged lookup.
+
+For flows with gaps, retransmissions or sequence wrap, the experimental
+[`sparse-biflow`](docs/profiling/experiments.md#sparse-tcp-history) layout
+can retain the dense measurements alongside ordinary TCP range history.
+For changing advertised windows or TCP options, try
+[`variable-biflow`](docs/profiling/experiments.md#variable-tcp-windows-and-headers).
+It includes sparse sequence tracking and allocates extra statistics
+only for the measurements that vary.
+
+On Linux x86-64, the experimental [GPU fold worker](docs/profiling/experiments.md#gpu-fold-worker)
+can process ordered measurement batches from either layout. Build with
+`--features gpu-fold` and supply a positive `DARKFLOW_GPU_SLOTS` and an
+absolute `DARKFLOW_GPU_LIBRARY` path to enable it. Cargo needs no CUDA
+installation. Leave the feature out for a CPU-only build.
 
 ### Benchmarking and profiling
 

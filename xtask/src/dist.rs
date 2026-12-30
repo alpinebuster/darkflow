@@ -221,12 +221,18 @@ fn installed_guide(readme: &str) -> anyhow::Result<String> {
     let (usage, _) = usage
         .split_once("\n## Installing a release\n")
         .context("README.md is missing the end of the usage guide")?;
-    let mut usage = usage.replace("](config.toml)", "](../../darkflow/config.toml.example)");
-    for dir in ["docs", "darkflow"] {
-        usage = usage.replace(
-            &format!("]({dir}/"),
-            &format!("](https://github.com/idlab-discover/DarkFlow/blob/main/{dir}/"),
+    // The diagram is an optional upstream reference, not a packaged image.
+    let mut usage = usage
+        .replace("](config.toml)", "](../../darkflow/config.toml.example)")
+        .replace(
+            "![DF Architecture Realtime](./docs/figures/realtime.png)",
+            "[DF Architecture Realtime](docs/figures/realtime.png)",
         );
+    for dir in ["docs", "darkflow"] {
+        let upstream = format!("](https://github.com/idlab-discover/RustiFlow/blob/main/{dir}/");
+        for prefix in ["", "./"] {
+            usage = usage.replace(&format!("]({prefix}{dir}/"), &upstream);
+        }
     }
     Ok(format!(
         "# DarkFlow\n\n\
@@ -415,11 +421,15 @@ mod tests {
     #[test]
     fn installed_guide_needs_only_packaged_files() {
         let guide = installed_guide(include_str!("../../README.md")).unwrap();
-        let local: Vec<_> = guide
+        let targets: Vec<_> = guide
             .split("](")
             .skip(1)
             .map(|link| link.split_once(')').unwrap().0)
-            .filter(|target| !target.starts_with("https://"))
+            .collect();
+        let local: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|target| !target.starts_with("https://") && !target.starts_with('#'))
             .collect();
         assert_eq!(
             local,
@@ -429,7 +439,23 @@ mod tests {
                 "LICENSE",
             ]
         );
-        assert!(guide.contains("darkflow -f rustiflow pcap"));
+        let anchors: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|target| target.starts_with('#'))
+            .collect();
+        assert_eq!(anchors, ["#early-export"]);
+        assert!(guide.contains("\n### Early export\n"));
+        let upstream = "https://github.com/idlab-discover/RustiFlow/blob/main";
+        for path in [
+            "docs/profiling/README.md#userspace-replay",
+            "docs/figures/realtime.png",
+        ] {
+            let target = format!("{upstream}/{path}");
+            assert!(targets.contains(&target.as_str()));
+        }
+        assert!(!guide.contains("![DF Architecture Realtime]"));
+        assert!(guide.contains("darkflow -f darkflow pcap trace.pcap"));
         assert!(guide.contains("## Flow semantics"));
         assert!(!guide.contains("cargo build"));
     }
